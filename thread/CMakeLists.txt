@@ -95,3 +95,8 @@ if(CONFIG_TRD_IMU)
 		${CMAKE_CURRENT_SOURCE_DIR}/imu
 	)
 endif()
+
+if(CONFIG_TRD_REFEREE)
+	target_sources(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/referee/trd_referee.cpp)
+	target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+endif()

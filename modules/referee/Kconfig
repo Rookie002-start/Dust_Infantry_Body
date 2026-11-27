@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+config REFEREE_PROTOCOL
+    bool "RoboMaster 2027 referee system receive protocol"
+    depends on CPP
+    help
+      Decode game status, robot status, shoot data and projectile allowance.

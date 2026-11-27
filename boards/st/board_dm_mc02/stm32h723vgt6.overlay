@@ -8,7 +8,7 @@
 		user-can1    = &fdcan1;
 		inter-can    = &fdcan2;      /* 上下板通信总线（与 head 同名，总线所有者组件用） */
 		user-can3	 = &fdcan3;
-		remote-uart  = &usart1;
+		referee-uart = &usart1;
 		vofa-uart	 = &uart7;
 		bmi088-accel = &bmi088_accel;
 		bmi088-gyro  = &bmi088_gyro;
@@ -61,12 +61,10 @@
 };
 
 &usart1 {
-	pinctrl-0 = <&usart1_tx_pa9 &usart1_rx_pa10>;
+	/* Referee User UART: TX from referee to PA10, with a common GND. */
+	pinctrl-0 = <&usart1_rx_pa10>;
 	pinctrl-names = "default";
-	current-speed = <921600>;
-	dmas = <&dmamux1 0 42 (STM32_DMA_PERIPH_TX | STM32_DMA_PRIORITY_HIGH)>,
-	       <&dmamux1 1 41 (STM32_DMA_PERIPH_RX | STM32_DMA_PRIORITY_HIGH)>;
-	dma-names = "tx", "rx";
+	current-speed = <115200>;
 	status = "okay";
 };
 
@@ -84,7 +82,6 @@
 	status = "okay";
 };
 
-/* USART1 DMA（遥控器接收）：DMAMUX1 通道 0/1 映射到 DMA1 */
 &dma1 {
 	status = "okay";
 };
@@ -139,7 +136,7 @@
 		   <&gpioc 3 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
 	/* SPI2(BMI088) DMA：DMAMUX1 通道 2/3 → DMA1 Stream2/3。
 	 * 请求号 SPI2_TX=40 / SPI2_RX=39（与 SPI2 共用 0x40003800 的 i2s2 节点里给出的映射）。
-	 * 通道 0/1 已给 USART1，这里错开用 2/3，务必落在 DMA1（dmamux 信道 0-7 → DMA1）。 */
+	 * 使用通道 2/3，务必落在 DMA1（dmamux 信道 0-7 → DMA1）。 */
 	dmas = <&dmamux1 2 40 (STM32_DMA_PERIPH_TX | STM32_DMA_PRIORITY_HIGH)>,
 	       <&dmamux1 3 39 (STM32_DMA_PERIPH_RX | STM32_DMA_PRIORITY_HIGH)>;
 	dma-names = "tx", "rx";

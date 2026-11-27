@@ -46,6 +46,7 @@ namespace inter_cmd
 
         // 下板 → 上板
         StateGimbal    = 0x30,   // GimbalState（云台反馈角）
+        StateReferee   = 0x31,   // RefereeState（裁判系统）
         StateTrace     = 0x32,   // TraceState（延迟诊断，仅 LATENCY_TRACE）
     };
 
@@ -144,6 +145,27 @@ namespace inter_cmd
         float pitch;       // 云台电机反馈 pitch (rad)
     };
 
+    enum class TeamColor : uint8_t
+    {
+        Unknown = 0,
+        Red = 1,
+        Blue = 2,
+    };
+
+    /// 状态分片（Down）：实际弹速、17 mm 允许发弹量、对方阵营与射击序号（12B）。
+    struct __attribute__((packed)) RefereeState
+    {
+        float    initial_speed_mps;
+        uint16_t projectile_allowance_17mm;
+        uint8_t  flags;
+        TeamColor enemy_color;
+        uint8_t  shot_seq;  // 每条有效 0x0207 上报递增，255 后回到 0
+        uint8_t  reserved[3];
+    };
+
+    constexpr uint8_t kRefereeFlagShotValid = 1u << 0;
+    constexpr uint8_t kRefereeFlagAllowanceValid = 1u << 1;
+
     /// 状态分片（Down）：自瞄延迟诊断，仅 CONFIG_LATENCY_TRACE=y 时进入下行帧。
     /// yaw_us/pitch_us 是下板本地 "CAN RX 中断 -> 云台控制帧提交" 的时间。
     struct __attribute__((packed)) TraceState
@@ -166,15 +188,18 @@ namespace inter_cmd
     constexpr uint8_t kOffImu     = 47;   // ImuState     16B → 47..62
 
     constexpr uint8_t kOffGimbal  = 0;    // GimbalState    8B → 0..7
-    constexpr uint8_t kOffTrace   = 8;    // TraceState    12B → 8..19（诊断构建）
+    constexpr uint8_t kOffReferee = 8;   // RefereeState  12B → 8..19
+    constexpr uint8_t kOffTrace   = 20;  // TraceState    12B → 20..31（诊断构建）
 
     // 偏移必须与结构体长度严格对齐（两端协议改错时在这里直接编译失败）
     static_assert(kOffComm + sizeof(CommState) == kOffAutoAim,
                   "CommState 长度与 kOffAutoAim 不一致（改了结构体就要同步改偏移）");
     static_assert(kOffAutoAim + sizeof(AutoAimState) == kOffImu,
                   "AutoAimState 长度与 kOffImu 不一致（改了结构体就要同步改偏移）");
-    static_assert(kOffGimbal + sizeof(GimbalState) == kOffTrace,
-                  "GimbalState 长度与 kOffTrace 不一致（改了结构体就要同步改偏移）");
+    static_assert(kOffGimbal + sizeof(GimbalState) == kOffReferee,
+                  "GimbalState 长度与 kOffReferee 不一致");
+    static_assert(kOffReferee + sizeof(RefereeState) == kOffTrace,
+                  "RefereeState 长度与 kOffTrace 不一致");
 
     /// 一个状态分片的布局描述
     struct StateFrag
@@ -193,6 +218,7 @@ namespace inter_cmd
         { Dir::Up,   FrameType::StateImu,     kOffImu,     sizeof(ImuState)     },
         // 下板 → 上板
         { Dir::Down, FrameType::StateGimbal,  kOffGimbal,  sizeof(GimbalState)  },
+        { Dir::Down, FrameType::StateReferee, kOffReferee, sizeof(RefereeState) },
 #if defined(CONFIG_LATENCY_TRACE)
         { Dir::Down, FrameType::StateTrace,   kOffTrace,   sizeof(TraceState)   },
 #endif
@@ -218,7 +244,7 @@ namespace inter_cmd
     }
 
     constexpr uint8_t kUpFrameLen   = FrameLen(Dir::Up);     // 63
-    constexpr uint8_t kDownFrameLen = FrameLen(Dir::Down);   // 8 / 20（诊断）
+    constexpr uint8_t kDownFrameLen = FrameLen(Dir::Down);   // 20 / 32（诊断）
 
     /// 编译期校验：分片不得越界、同方向不得重叠、类型不得重复
     constexpr bool StateFragsValid()

@@ -5,15 +5,15 @@
  *        - 状态分片有两个来源：
  *          ① 拉取（pull）：本板已有消费者、只发一次通道的量 → RefreshFromChannels()
  *          ② 入队（push）：只给对端用、本地没人消费的量 → PostFrame 走 k_msgq
- *        - 两个来源都写进同一份【本线程私有】分片缓存，聚合成 8B 聚合帧后整帧发出（0x200）
+ *        - 两个来源都写进同一份【本线程私有】分片缓存，聚合成 CAN FD 帧后整帧发出（0x200）
  *
  * ⚠️ 本线程是 user-can2 总线的所有者：初始化与收帧分发入口都在这里。
  *    接收侧（thread/inter_rx）只注册 CAN_RX_HANDLER，**不要**再次 Can::Init() /
  *    SetRxCallback()，否则会重复注册过滤器并覆盖分发入口。
  *
  * ⚠️ 总线带宽（CAN FD：仲裁段 1Mbps / 数据段 2Mbps，FDF + BRS）：
- *    本方向 8B 一帧 ≈ 0.11ms，对端 63B 一帧 ≈ 0.35ms，一轮合计 ≈ 0.46ms
- *    → 1ms 周期约占 46%，可行。总线忙时靠 Can::Send 的超时等待空邮箱，不直接丢帧。
+ *    常规帧本方向 20B，对端有效载荷 63B，发送周期为 1ms。
+ *    总线忙时靠 Can::Send 的超时等待空邮箱。
  *
  * @version 0.6
  * @date 2026-09-15
@@ -30,6 +30,9 @@
 #include "trd_inter_bus.hpp"  // 总线所有者（Init 在里面，本线程只当使用者）
 #include "gimbal_to.hpp"      // pull 来源：云台通道
 #include "can.hpp"
+#if defined(CONFIG_TRD_REFEREE)
+#include "referee_to.hpp"
+#endif
 #include "Irq_handlers.h"
 #if defined(CONFIG_WDT_SUPERVISOR)
 #include "health.hpp"
@@ -45,7 +48,7 @@ namespace thread::mcu_inter
     static Thread<2048> thread_{};
     static constexpr inter_cmd::Dir kDir       = inter_cmd::Dir::Down;   // 本线程发送方向
     static constexpr uint8_t        kFrameSize = 64;                     // 聚合帧缓冲上限
-    static constexpr uint8_t        kStateLen  = inter_cmd::FrameLen(kDir);    // 8
+    static constexpr uint8_t        kStateLen  = inter_cmd::FrameLen(kDir);
     static constexpr uint32_t       kPeriodMs  = 1;                      // FD 整帧，见文件头带宽说明
     static constexpr uint32_t       kTxTimeoutMs = 2;                    // 等空 TX 邮箱，别直接丢帧
 
@@ -138,6 +141,40 @@ namespace thread::mcu_inter
             UpdateSlot(inter_cmd::FrameType::StateGimbal,
                        reinterpret_cast<const uint8_t *>(&st), sizeof(st));
         }
+
+#if defined(CONFIG_TRD_REFEREE)
+        static topic::referee_to::ShootMessage shot{};
+        static topic::referee_to::ProjectileAllowanceMessage allowance{};
+        static topic::referee_to::RobotMessage robot{};
+        (void)zbus_chan_read(&pub_referee_shoot_data, &shot, K_NO_WAIT);
+        (void)zbus_chan_read(&pub_referee_projectile_allowance, &allowance, K_NO_WAIT);
+        (void)zbus_chan_read(&pub_referee_robot_status, &robot, K_NO_WAIT);
+
+        // 0x0207 按事件上报，0x0201 和 0x0208 均以 10 Hz 周期上报。
+        constexpr int64_t kRefereeStatusTimeoutMs = 500;
+        const int64_t now = k_uptime_get();
+        inter_cmd::RefereeState state{};
+        if (shot.valid) {
+            state.initial_speed_mps = shot.data.initial_speed_mps;
+            state.shot_seq = shot.shot_seq;
+            state.flags |= inter_cmd::kRefereeFlagShotValid;
+        }
+        if (allowance.valid && now - allowance.timestamp_ms <= kRefereeStatusTimeoutMs) {
+            state.projectile_allowance_17mm = allowance.data.projectile_allowance_17mm;
+            state.flags |= inter_cmd::kRefereeFlagAllowanceValid;
+        }
+        if (robot.valid && now - robot.timestamp_ms <= kRefereeStatusTimeoutMs) {
+            const uint8_t id = robot.status.robot_id;
+            // 2027 裁判协议附录二：2 和 102 为保留编号。
+            if (id >= 1u && id <= 11u && id != 2u) {
+                state.enemy_color = inter_cmd::TeamColor::Blue;
+            } else if (id >= 101u && id <= 111u && id != 102u) {
+                state.enemy_color = inter_cmd::TeamColor::Red;
+            }
+        }
+        UpdateSlot(inter_cmd::FrameType::StateReferee,
+                   reinterpret_cast<const uint8_t *>(&state), sizeof(state));
+#endif
     }
 
     /**

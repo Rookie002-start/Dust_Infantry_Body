@@ -24,6 +24,7 @@ set(ZEPHYR_EXTRA_MODULES
   "${CMAKE_CURRENT_SOURCE_DIR}/modules/vofa+"
   # 工程自带的调参终端模块（RTT 收命令行改双环 PID 的 kp/ki，业务侧只 include dbg.hpp）
   "${CMAKE_CURRENT_SOURCE_DIR}/modules/dbg"
+  "${CMAKE_CURRENT_SOURCE_DIR}/modules/referee"
 )
 set(ZEPHYR_SDK_INSTALL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../zephyr-sdk-1.0.1" CACHE PATH "")
 

@@ -1,0 +1,4 @@
+name: referee
+build:
+  cmake: .
+  kconfig: Kconfig

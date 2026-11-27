@@ -203,7 +203,19 @@ config TRD_TEST
     help
       Enable the TEST thread.
 
+config TRD_REFEREE
+    bool "Referee system UART receive thread"
+    depends on CPP
+    depends on $(dt_alias_enabled,referee-uart)
+    select REFEREE_PROTOCOL
+    select UART_INTERRUPT_DRIVEN
+    select RING_BUFFER
+    select ZBUS
+    help
+      Receive and publish data from the referee UART.
+
 config TRD_REMOTE
+    depends on $(dt_alias_enabled,remote-uart)
     bool "REMOTE thread task"
     default n
     select DUST_MOD_DEV_REMOTE
