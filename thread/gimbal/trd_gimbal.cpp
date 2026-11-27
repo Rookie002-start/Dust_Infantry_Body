@@ -19,6 +19,9 @@
 #include "lpf.hpp"
 #include "notch.hpp"
 #include "vofa.hpp"
+#if defined(CONFIG_TRD_REFEREE)
+#include "referee_to.hpp"
+#endif
 #if defined(CONFIG_WDT_SUPERVISOR)
 #include "health.hpp"
 #endif
@@ -331,7 +334,7 @@ static constexpr float kAimPitchOmegaFfGain = 1.0f;
 static constexpr float kAimPitchAlphaFfGain = 0.7f;
 
 static constexpr float kPitchAimAlphaLpfHz = 50.0f;
-static constexpr bool  kPitchAimAlphaNotchEnable = true;
+static constexpr bool  kPitchAimAlphaNotchEnable = false;
 static constexpr float kPitchAimAlphaNotchCenterHz = 12.0f;
 static constexpr float kPitchAimAlphaNotchQ = 3.0f;
 static constexpr float kPitchAimAlphaNotchDepthDb = 8.0f;
@@ -1321,6 +1324,7 @@ static void VofaPublish(const DmMotor::Snapshot &snap,
     g_loop.vofa_div = 0;
 
     const float tau_measured = sign * snap.torque;
+#if defined(CONFIG_WAVE_TEST)
     // ch0..15: 时间, LQR目标角, 实测角, 反馈角速度, 速率给定,
     // 实测力矩, 重力前馈, 修正力矩, tauLqr, tauFf, tauEso, 输出力矩,
     // 低通角速度, 编码器角速度, 测试状态, 台阶序号
@@ -1342,8 +1346,87 @@ static void VofaPublish(const DmMotor::Snapshot &snap,
         test_phase,
         static_cast<float>(step_index),
     };
+#else
+    (void)test_phase;
+    (void)step_index;
+
+    float shot_seq = 0.0f;
+#if defined(CONFIG_TRD_REFEREE)
+    static topic::referee_to::ShootMessage shot {};
+    if (zbus_chan_read(&pub_referee_shoot_data, &shot, K_NO_WAIT) == 0 &&
+        shot.valid) {
+        shot_seq = static_cast<float>(shot.shot_seq);
+    }
+#endif
+
+    // bit0 AutoAim 开关, bit1 VisionOk, bit2 自瞄使能, bit3 VisionFire,
+    // bit4 遥控链路, bit5 gimbal_stop, bit6 上板在线。
+    const auto &comm = g_command.msg.comm;
+    const uint8_t autoaim_flags =
+        static_cast<uint8_t>(
+            (comm.Switch.AutoAim != 0u ? 0x01u : 0u) |
+            (inter_cmd::CommVisionOk(comm) ? 0x02u : 0u) |
+            (g_auto_aim.enabled ? 0x04u : 0u) |
+            (inter_cmd::CommVisionFire(comm) ? 0x08u : 0u) |
+            (inter_cmd::CommLinkOk(comm) ? 0x10u : 0u) |
+            (gimbal_stop ? 0x20u : 0u) |
+            (g_command.msg.online ? 0x40u : 0u));
+
+    // 控制器限幅/工作状态位。
+    // bit0 反馈有效, bit1 电机掉线, bit2 电机使能, bit3 ESO接入,
+    // bit4 软限幅, bit5 硬限幅, bit6 斜率限幅。
+    const uint8_t controller_flags =
+        static_cast<uint8_t>(
+            (fb.valid ? 0x01u : 0u) |
+            (state.lost_prev ? 0x02u : 0u) |
+            (state.enabled_prev ? 0x04u : 0u) |
+            (output.lqr.esoActive ? 0x08u : 0u) |
+            (output.lqr.softLimit ? 0x10u : 0u) |
+            (output.lqr.hardLimit ? 0x20u : 0u) |
+            (output.lqr.slewLimit ? 0x40u : 0u));
+
+    // 自动锁敌 pitch 跟随诊断。角度/deg，角速度/deg/s，角加速度/deg/s²，
+    // 力矩/N·m，时间/s。
+    // ch0..24: 时间, 视觉原始目标角, LQR参考角, IMU实测角, 电机编码器角,
+    // 角误差, 视觉原始角速度, LQR参考角速度, IMU角速度, 编码器角速度,
+    // 视觉原始角加速度, LQR参考角加速度, 重力前馈, 总前馈力矩,
+    // LQR修正力矩, 积分力矩, ESO补偿, 偏置补偿, 最终输出力矩, 电机反馈力矩,
+    // 自瞄状态位, 控制器状态位, 本秒环超时数, 本秒最大执行tick
+    const float frame[] = {
+        static_cast<float>(k_uptime_get_32()) * 1e-3f,
+        g_auto_aim.pitch_angle * kRadToDeg,
+        output.lqr.thetaRef * kRadToDeg,
+        fb.ang * kRadToDeg,
+        sign * snap.radian / kJointRatio * kRadToDeg,
+        (output.lqr.thetaRef - fb.ang) * kRadToDeg,
+        g_auto_aim.pitch_omega * kRadToDeg,
+        output.lqr.omegaRef * kRadToDeg,
+        fb.omega * kRadToDeg,
+        sign * snap.omega / kJointRatio * kRadToDeg,
+        g_auto_aim.pitch_accl * kRadToDeg,
+        output.lqr.alphaRef * kRadToDeg,
+        gravity,
+        output.lqr.tauFf,
+        output.lqr.tauLqr - output.lqr.tauFf,
+        output.lqr.tauI,
+        output.lqr.tauEso,
+        output.lqr.tauBias,
+        output.torque,
+        tau_measured,
+        static_cast<float>(autoaim_flags),
+        static_cast<float>(controller_flags),
+        static_cast<float>(g_loop.overruns),
+        static_cast<float>(g_loop.body_max),
+        shot_seq,
+    };
+#endif
+#if defined(CONFIG_WAVE_TEST)
     static_assert(sizeof(frame) / sizeof(frame[0]) == 16,
-                  "VOFA frame must contain exactly 16 channels");
+                  "test VOFA frame must contain exactly 16 channels");
+#else
+    static_assert(sizeof(frame) / sizeof(frame[0]) == 25,
+                  "pitch diagnostic VOFA frame must contain exactly 25 channels");
+#endif
 
     vofa::Send(frame, sizeof(frame) / sizeof(frame[0]));
 }

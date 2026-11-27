@@ -52,7 +52,7 @@
 namespace vofa
 {
     /// 单帧通道数上限（JustFloat 本身不限，这里只受内部缓冲约束）
-    constexpr uint8_t kMaxChannels = 16;
+    constexpr uint8_t kMaxChannels = 25;
 
     /// 单帧字节数上限：kMaxChannels × 4 字节 float + 4 字节帧尾
     constexpr uint8_t kMaxFrameBytes = kMaxChannels * 4 + 4;
