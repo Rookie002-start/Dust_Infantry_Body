@@ -19,6 +19,11 @@
 #include "lpf.hpp"
 #include "notch.hpp"
 #include "vofa.hpp"
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+#include "dbg.hpp"
+#include "gimbal_id_bench.hpp"
+#include <zephyr/sys/atomic.h>
+#endif
 #if defined(CONFIG_TRD_REFEREE)
 #include "referee_to.hpp"
 #endif
@@ -27,12 +32,11 @@
 #endif
 
 #include <algorithm>
+#include <errno.h>
 #include <math.h>
 #include <string.h>
 #include <zephyr/kernel.h>
-#if defined(CONFIG_LATENCY_TRACE)
 #include <zephyr/sys/time_units.h>
-#endif
 #include <zephyr/logging/log.h>
 
 LOG_MODULE_REGISTER(gimbal, LOG_LEVEL_INF);
@@ -43,30 +47,10 @@ using namespace instance::gimbal;
 
 // ==================== 结构体与枚举 ====================
 enum class FbSource : uint8_t { Encoder, Imu };
-enum class TestWave : uint8_t { Sine, Sweep, Steps };
-enum class WaveInject : uint8_t { Position, Rate };
-enum class PitchWavePhase : uint8_t { Inactive, Homing, Settle, Inject, Abort };
-enum class StepPhase : uint8_t {
-    Inactive,
-    Homing,
-    Run,
-    Return,
-    Settle,
-    Abort,
-};
-
 struct Feedback {
     float ang   = 0.0f;
     float omega = 0.0f;
     bool  valid = false;
-};
-
-struct StepState {
-    bool active_prev = false;
-    StepPhase phase = StepPhase::Inactive;
-    uint8_t step_index = 0;
-    uint32_t phase_start_ms = 0;
-    float center_angle = 0.0f;
 };
 
 struct AxisState {
@@ -77,10 +61,6 @@ struct AxisState {
     DmErrorStatus err_prev = DmErrorStatus::Disable;
     uint32_t disable_ticks = 0;
     alg::filter::LowPassFilter omega_lpf {};
-    float wave_base_angle = 0.0f;
-    float test_hold_angle = 0.0f;
-    bool test_hold_valid = false;
-    StepState steps {};
 };
 
 struct LqrTuning {
@@ -128,12 +108,14 @@ struct TargetState {
     float yaw_target = 0.0f;
     float pitch_target = 0.0f;
     float yaw_stick_omega_ff = 0.0f;
-    float yaw_wave_rate = 0.0f;
-    float pitch_wave_rate = 0.0f;
 };
 
 struct AxisOutput {
     float torque = 0.0f;
+    float tau_base = 0.0f;
+    float tau_prbs = 0.0f;
+    float tau_wire = 0.0f;
+    bool queued = false;
     alg::lqr_eso::Output lqr {};
 };
 
@@ -152,49 +134,16 @@ struct ImuStateCache {
 struct RxState {
     volatile uint32_t yaw_ms = 0;
     volatile uint32_t pitch_ms = 0;
+    volatile uint32_t yaw_cycles = 0;
+    volatile uint32_t pitch_cycles = 0;
+    volatile uint32_t yaw_seq = 0;
+    volatile uint32_t pitch_seq = 0;
 };
 
 struct ChassisYawFeedforward {
     float rate = 0.0f;
     float torque = 0.0f;
     alg::filter::LowPassFilter rate_lpf {};
-};
-
-struct TestWaveState {
-    bool     on = true;
-    float    phase = 0.0f;
-    uint32_t sweep_t0 = 0;
-    uint8_t  sweep_idx = 0;
-    float    freq = 0.0f;
-    float    value = 0.0f;
-};
-
-struct StepLevel {
-    float value;
-    uint32_t hold_ms;
-};
-
-struct StepProfile {
-    const StepLevel *levels;
-    uint8_t count;
-    bool home_to_zero;
-    float home_rate;
-    float home_tolerance;
-    float home_omega_tolerance;
-    float safe_limit;
-    float guard_time;
-    float breakaway_rate;
-    uint32_t kick_ms;
-    uint32_t settle_ms;
-    uint32_t timeout_ms;
-    const char *name;
-};
-
-struct PitchWaveState {
-    bool active_prev = false;
-    PitchWavePhase phase = PitchWavePhase::Inactive;
-    uint32_t start_ms = 0;
-    uint32_t stable_since_ms = 0;
 };
 
 struct LoopState {
@@ -245,6 +194,8 @@ static constexpr uint32_t kVofaDiv = 5;
 static constexpr int8_t kYawAutoSign    = -1;
 static constexpr int8_t kPitchAutoSign  = +1;
 static constexpr int8_t kYawMotorSign   = +1;
+// 枪管与底盘正前方对齐时的电机读数，对应 infantry_node 的 yaw_zero_rad。
+static constexpr float kYawZeroRad = -0.855f;
 static constexpr int8_t kPitchMotorSign = -1;
 #if CONFIG_TRD_GIMBAL_FB_IMU
 static constexpr int8_t kYawImuSign     = -1;
@@ -265,8 +216,8 @@ static_assert(kYawPosFb == FbSource::Encoder && kYawRateFb == FbSource::Encoder 
 // ==================== LQR+ESO 参数 ====================
 // 双轴控制结构相同，参数独立整定。
 static constexpr LqrTuning kYawLqr {
-    .j = 0.048f,
-    .b = 0.040f,
+    .j = 0.040f,
+    .b = 0.04f,
     .tauCoulomb = 0.0f,
     .coulombSmooth = 0.03f,
     .kTheta = 24.0f,
@@ -289,8 +240,8 @@ static constexpr LqrTuning kYawLqr {
 
 static constexpr LqrTuning kPitchLqr {
     .j = 0.029841888f,
-    .b = 0.210f,
-    .tauCoulomb = 0.21f,
+    .b = 0.035f,
+    .tauCoulomb = 0.0f,
     .coulombSmooth = 0.03f,
     .kTheta = 27.0f,
     .kOmega = 1.5f,
@@ -320,8 +271,7 @@ static constexpr bool kYawFeedforwardEnable = true;
 static constexpr bool kPitchFeedforwardEnable = true;
 static constexpr float kYawChassisRateFfGain =
     (kYawPosFb == FbSource::Imu && kYawRateFb == FbSource::Encoder) ? -1.0f : 0.0f;
-static constexpr float kYawChassisTorqueFfGain =
-    (kYawPosFb == FbSource::Imu && kYawRateFb == FbSource::Imu) ? 1.0f : 0.0f;
+static constexpr float kYawChassisTorqueFfGain = 0.0f;
 static constexpr float kYawChassisRateLpfHz = 50.0f;
 
 static constexpr float kYawSensitivity = 0.008f;
@@ -343,118 +293,8 @@ static constexpr float kPitchGravGain = -0.785f;
 static constexpr float kPitchGravCos =  1.277f;
 static constexpr float kPitchGravSin = -0.122f;
 
-// ==================== 测试波形参数 ====================
-// #define CONFIG_WAVE_TEST 1
-static constexpr TestWave kTestWave = TestWave::Steps;
-static constexpr WaveInject kWaveInject = WaveInject::Position;
-static constexpr bool kYawAxisTestEnable = false;
-static constexpr bool kPitchAxisTestEnable = true;
-
-static constexpr float kTestTorqueBudget = 0.5f * kTorqueLimit;
-static constexpr float kYawTestAmpPos = 0.20f;
-static constexpr float kYawTestAmpRate = 2.0f;
-static constexpr float kPitchTestAmpPos = 0.20f;
-static constexpr float kPitchTestAmpRate = 0.30f;
-static constexpr float kSinFreqHz = 2.0f;
-static constexpr float kSweepFreqs[] = {
-    3.0f, 4.0f, 6.0f, 7.0f, 7.5f, 8.0f, 8.5f, 9.0f,
-};
-static constexpr uint32_t kSweepDwellMs = 5000;
-
-static constexpr float kTestHomeRate = 0.25f;
-static constexpr float kTestHomeTolerance = 0.02f;
-static constexpr float kTestHomeOmegaTolerance = 0.08f;
-static constexpr float kStepRateKOmega = 3.0f;
-static constexpr float kStepGuardTime = 0.10f;
-static constexpr uint32_t kPitchWaveSettleMs = 100u;
-static constexpr uint32_t kTestHomeTimeoutMs = 3000u;
-static constexpr float kStepSafeLimit = 0.20f;
-static constexpr uint32_t kStepSettleMs = 400u;
-static constexpr StepLevel kPositionStepLevels[] = {
-    { 0.05f, 1500u},
-    {-0.05f, 1500u},
-    { 0.10f, 1500u},
-    {-0.10f, 1500u},
-};
-static constexpr StepLevel kRateStepLevels[] = {
-    { 0.20f, 700u},
-    {-0.20f, 700u},
-    { 0.30f, 500u},
-    {-0.30f, 500u},
-};
-
-static constexpr bool kWaveTestActive =
-#ifdef CONFIG_WAVE_TEST
-    true;
-#else
-    false;
-#endif
-
-static constexpr bool kWaveSteps =
-#ifdef CONFIG_WAVE_TEST
-    (kTestWave == TestWave::Steps);
-#else
-    false;
-#endif
-
-static constexpr bool kWaveSineSweep =
-#ifdef CONFIG_WAVE_TEST
-    (kTestWave == TestWave::Sine || kTestWave == TestWave::Sweep);
-#else
-    false;
-#endif
-
-static constexpr bool kYawWaveformActive =
-    kWaveTestActive && kYawAxisTestEnable && kWaveSineSweep;
-static constexpr bool kPitchWaveformActive =
-    kWaveTestActive && kPitchAxisTestEnable && kWaveSineSweep;
-static constexpr bool kStepRateInject = (kWaveInject == WaveInject::Rate);
-static constexpr bool kYawStepsActive =
-    kWaveTestActive && kYawAxisTestEnable && kWaveSteps;
-static constexpr bool kPitchStepsActive =
-    kWaveTestActive && kPitchAxisTestEnable && kWaveSteps;
-static constexpr bool kVofaYawTest =
-    kWaveTestActive && kYawAxisTestEnable && !kPitchAxisTestEnable;
-
-static constexpr StepProfile kYawStepProfile {
-    .levels = kStepRateInject ? kRateStepLevels : kPositionStepLevels,
-    .count = static_cast<uint8_t>(
-        (kStepRateInject ? sizeof(kRateStepLevels) : sizeof(kPositionStepLevels)) /
-        sizeof(StepLevel)),
-    .home_to_zero = false,
-    .home_rate = kTestHomeRate,
-    .home_tolerance = kTestHomeTolerance,
-    .home_omega_tolerance = kTestHomeOmegaTolerance,
-    .safe_limit = 0.0f,
-    .guard_time = kStepRateInject ? kStepGuardTime : 0.0f,
-    .breakaway_rate = 0.25f,
-    .kick_ms = 120u,
-    .settle_ms = kStepSettleMs,
-    .timeout_ms = kTestHomeTimeoutMs,
-    .name = "yaw",
-};
-
-static constexpr StepProfile kPitchStepProfile {
-    .levels = kStepRateInject ? kRateStepLevels : kPositionStepLevels,
-    .count = static_cast<uint8_t>(
-        (kStepRateInject ? sizeof(kRateStepLevels) : sizeof(kPositionStepLevels)) /
-        sizeof(StepLevel)),
-    .home_to_zero = true,
-    .home_rate = kTestHomeRate,
-    .home_tolerance = kTestHomeTolerance,
-    .home_omega_tolerance = kTestHomeOmegaTolerance,
-    .safe_limit = kStepSafeLimit,
-    .guard_time = kStepRateInject ? kStepGuardTime : 0.0f,
-    .breakaway_rate = 0.25f,
-    .kick_ms = 120u,
-    .settle_ms = kStepSettleMs,
-    .timeout_ms = kTestHomeTimeoutMs,
-    .name = "pitch",
-};
-
-static_assert(kStepSafeLimit < kPitchMax &&
-              -kStepSafeLimit > kPitchMin,
-              "pitch step guard must stay inside soft limits");
+// 默认导出 yaw 自瞄诊断。
+static constexpr bool kVofaYawPublish = true;
 
 // ==================== 运行状态 ====================
 static Thread<2048> thread_ {};
@@ -484,8 +324,58 @@ static LatencyTraceState g_trace {};
 static ChassisYawFeedforward g_chassis_yaw {};
 static alg::filter::LowPassFilter g_pitch_aim_alpha_lpf {};
 static alg::filter::NotchFilter g_pitch_aim_alpha_notch {};
-static TestWaveState g_test_wave {};
-static PitchWaveState g_pitch_wave {};
+
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+namespace idb = thread::gimbal::id_bench;
+
+enum class IdShellAction : uint8_t {
+    None,
+    Arm,
+    Start,
+    Abort,
+    Reset,
+};
+
+static idb::Controller g_id_bench {};
+static atomic_t g_id_shell_action;
+static atomic_t g_id_tx_done;
+static atomic_t g_id_tx_error;
+static alg::lqr_eso::Config g_id_yaw_config {};
+static alg::lqr_eso::Config g_id_pitch_config {};
+static bool g_id_controller_saved = false;
+static bool g_id_target_locked = false;
+static bool g_id_targets_valid = false;
+static float g_id_yaw_hold = 0.0f;
+static float g_id_pitch_hold = 0.0f;
+static uint32_t g_id_last_tx_done = 0;
+static uint32_t g_id_tx_idle_ticks = 0;
+static uint32_t g_id_log_start_ms = 0;
+static uint32_t g_id_last_drop = 0;
+static int64_t g_id_armed_at_ms = 0;
+
+static constexpr float kIdTorqueLimit =
+    static_cast<float>(CONFIG_GIMBAL_ID_TORQUE_LIMIT_MNM) * 0.001f;
+static constexpr uint32_t kIdArmTimeoutMs = 10000U;
+
+static bool IdAxisIsYaw()
+{
+#if defined(CONFIG_GIMBAL_ID_AXIS_YAW)
+    return true;
+#else
+    return false;
+#endif
+}
+
+static bool IdTargetsLocked()
+{
+    return g_id_target_locked && g_id_bench.IsLocked();
+}
+#else
+static bool IdTargetsLocked()
+{
+    return false;
+}
+#endif
 
 // ==================== 工具函数 ====================
 static float NormalizeAngle(float angle)
@@ -512,310 +402,11 @@ static const char *FbName(FbSource source)
     return source == FbSource::Imu ? "IMU" : "ENC";
 }
 
-static float TestHoldAngle(AxisState &st, const Feedback &fb,
-                           bool ready, bool reset)
-{
-    if (!ready) {
-        st.test_hold_valid = false;
-        return fb.ang;
-    }
-    if (reset || !st.test_hold_valid) {
-        st.test_hold_angle = fb.ang;
-        st.test_hold_valid = true;
-    }
-    return st.test_hold_angle;
-}
-
 /// pitch 重力前馈（关节系 N·m，抬头为正）
 static float PitchGravityFeedforward(float angle)
 {
     return kPitchGravGain *
            (kPitchGravCos * cosf(angle) + kPitchGravSin * sinf(angle));
-}
-
-static void ResetSteps(StepState &state)
-{
-    state = {};
-}
-
-static float RateCenterCommand(const Feedback &fb, float center_angle,
-                               const StepProfile &profile)
-{
-    const float error = fb.ang - center_angle;
-    if (error > profile.home_tolerance) {
-        return -profile.home_rate;
-    }
-    if (error < -profile.home_tolerance) {
-        return profile.home_rate;
-    }
-    return fb.omega > 0.0f ? -profile.home_rate : profile.home_rate;
-}
-
-/// 通用台阶状态机：按注入方式生成位置或速率命令。
-static float GenerateSteps(AxisState &st, const Feedback &fb,
-                           const StepProfile &profile, bool rate_injection,
-                           bool active, bool reset)
-{
-    StepState &state = st.steps;
-    const float idle_command = rate_injection ? 0.0f : fb.ang;
-    if (!active) {
-        if (state.active_prev) {
-            ResetSteps(state);
-        }
-        return idle_command;
-    }
-
-    const uint32_t now = k_uptime_get_32();
-    if (reset || !state.active_prev) {
-        ResetSteps(state);
-        state.active_prev = true;
-        state.phase = StepPhase::Homing;
-        state.phase_start_ms = now;
-        state.center_angle = profile.home_to_zero ? 0.0f : fb.ang;
-        LOG_INF("%s steps: %s injection, center=%d mrad",
-                profile.name, rate_injection ? "rate" : "position",
-                static_cast<int>(state.center_angle * 1000.0f));
-    }
-
-    if (state.phase == StepPhase::Abort) {
-        return idle_command;
-    }
-
-    const float position = fb.ang - state.center_angle;
-    if (profile.safe_limit > 0.0f &&
-        state.phase != StepPhase::Homing &&
-        fabsf(position) > profile.safe_limit) {
-        if (rate_injection) {
-            if (state.phase != StepPhase::Return) {
-                state.phase = StepPhase::Return;
-                state.phase_start_ms = now;
-            }
-        } else {
-            state.phase = StepPhase::Abort;
-            LOG_ERR("%s steps: safe limit exceeded, torque disabled",
-                    profile.name);
-        }
-    }
-
-    const bool at_center =
-        fabsf(position) <= profile.home_tolerance &&
-        fabsf(fb.omega) <= profile.home_omega_tolerance;
-
-    if (state.phase == StepPhase::Homing) {
-        if (at_center) {
-            state.phase = StepPhase::Run;
-            state.step_index = 0;
-            state.phase_start_ms = now;
-            LOG_INF("%s steps: center reached", profile.name);
-        } else if (now - state.phase_start_ms >= profile.timeout_ms) {
-            state.phase = StepPhase::Abort;
-            LOG_ERR("%s steps: homing timeout, torque disabled",
-                    profile.name);
-        } else {
-            return rate_injection
-                       ? RateCenterCommand(fb, state.center_angle, profile)
-                       : state.center_angle;
-        }
-    }
-
-    if (state.phase == StepPhase::Return) {
-        if (at_center) {
-            state.phase = StepPhase::Settle;
-            state.phase_start_ms = now;
-            return rate_injection ? 0.0f : state.center_angle;
-        }
-        if (now - state.phase_start_ms >= profile.timeout_ms) {
-            state.phase = StepPhase::Abort;
-            LOG_ERR("%s steps: return timeout, torque disabled",
-                    profile.name);
-            return idle_command;
-        }
-        return rate_injection
-                   ? RateCenterCommand(fb, state.center_angle, profile)
-                   : state.center_angle;
-    }
-
-    if (state.phase == StepPhase::Settle) {
-        if (now - state.phase_start_ms >= profile.settle_ms) {
-            state.step_index =
-                static_cast<uint8_t>((state.step_index + 1u) % profile.count);
-            state.phase = StepPhase::Run;
-            state.phase_start_ms = now;
-            const float value = profile.levels[state.step_index].value;
-            if (rate_injection) {
-                LOG_INF("%s step %u: %d mrad/s", profile.name,
-                        static_cast<unsigned>(state.step_index + 1u),
-                        static_cast<int>(value * 1000.0f));
-            } else {
-                LOG_INF("%s step %u: %d mrad", profile.name,
-                        static_cast<unsigned>(state.step_index + 1u),
-                        static_cast<int>(value * 1000.0f));
-            }
-        }
-        return rate_injection ? 0.0f : state.center_angle;
-    }
-
-    if (state.phase == StepPhase::Abort) {
-        return idle_command;
-    }
-
-    if (now - state.phase_start_ms >=
-        profile.levels[state.step_index].hold_ms) {
-        state.phase = StepPhase::Return;
-        state.phase_start_ms = now;
-        return rate_injection
-                   ? RateCenterCommand(fb, state.center_angle, profile)
-                   : state.center_angle;
-    }
-
-    float command = profile.levels[state.step_index].value;
-    if (rate_injection) {
-        const uint32_t elapsed = now - state.phase_start_ms;
-        if (command != 0.0f && elapsed < profile.kick_ms &&
-            fabsf(command) < profile.breakaway_rate) {
-            command = copysignf(profile.breakaway_rate, command);
-        }
-        if (profile.safe_limit > 0.0f) {
-            const float projected = position + command * profile.guard_time;
-            if (fabsf(projected) > profile.safe_limit) {
-                state.phase = StepPhase::Return;
-                state.phase_start_ms = now;
-                command = RateCenterCommand(fb, state.center_angle, profile);
-            }
-        }
-    } else {
-        command += state.center_angle;
-        if (profile.safe_limit > 0.0f) {
-            command = std::clamp(command,
-                                 state.center_angle - profile.safe_limit,
-                                 state.center_angle + profile.safe_limit);
-        }
-    }
-
-    return command;
-}
-
-static void ResetPitchWave()
-{
-    g_pitch_wave = {};
-    g_test_wave.phase = 0.0f;
-    g_test_wave.value = 0.0f;
-    g_test_wave.sweep_t0 = 0;
-    g_test_wave.sweep_idx = 0;
-}
-
-/// pitch 波形状态机：位置闭环回中，稳定后从 0 开始注入。
-static PitchWavePhase UpdatePitchWave(const Feedback &fb, bool active, bool reset)
-{
-    auto &state = g_pitch_wave;
-    if (!active) {
-        if (state.active_prev) {
-            ResetPitchWave();
-        }
-        return PitchWavePhase::Inactive;
-    }
-
-    const uint32_t now = k_uptime_get_32();
-    if (reset || !state.active_prev) {
-        ResetPitchWave();
-        state.active_prev = true;
-        state.phase = PitchWavePhase::Homing;
-        state.start_ms = now;
-        LOG_INF("pitch wave test: homing before injection");
-    }
-
-    if (state.phase == PitchWavePhase::Inject ||
-        state.phase == PitchWavePhase::Abort) {
-        return state.phase;
-    }
-
-    if (now - state.start_ms >= kTestHomeTimeoutMs) {
-        state.phase = PitchWavePhase::Abort;
-        LOG_ERR("pitch wave test: homing timeout, torque disabled");
-        return state.phase;
-    }
-
-    const bool centered =
-        fabsf(fb.ang) <= kTestHomeTolerance &&
-        fabsf(fb.omega) <= kTestHomeOmegaTolerance;
-
-    if (state.phase == PitchWavePhase::Homing) {
-        g_test_wave.phase = 0.0f;
-        g_test_wave.value = 0.0f;
-        if (centered) {
-            state.phase = PitchWavePhase::Settle;
-            state.stable_since_ms = now;
-        }
-        return state.phase;
-    }
-
-    if (!centered) {
-        state.phase = PitchWavePhase::Homing;
-        state.stable_since_ms = 0;
-        return state.phase;
-    }
-
-    if (now - state.stable_since_ms >= kPitchWaveSettleMs) {
-        state.phase = PitchWavePhase::Inject;
-        g_test_wave.phase = 0.0f;
-        g_test_wave.value = 0.0f;
-        LOG_INF("pitch wave test: centered, injection enabled");
-    }
-    return state.phase;
-}
-
-// ==================== 测试波形 ====================
-/// 按惯量和频率限制波形幅值，避免力矩饱和。
-static float TestAmpAt(float f_hz, bool pitch_axis)
-{
-    const bool  rate = (kWaveInject == WaveInject::Rate);
-    const float j = pitch_axis ? kPitchLqr.j : kYawLqr.j;
-    const float base = rate ? (pitch_axis ? kPitchTestAmpRate : kYawTestAmpRate)
-                            : (pitch_axis ? kPitchTestAmpPos : kYawTestAmpPos);
-    if (f_hz <= 0.01f) {
-        return base;
-    }
-    const float w      = k2Pi * f_hz;
-    const float accMax = kTestTorqueBudget / j;
-    const float cap    = accMax / (rate ? w : w * w);
-    return (cap < base) ? cap : base;
-}
-
-/// 生成本拍归一化测试波形；每周期只能调用一次。
-[[maybe_unused]] static float WaveShape()
-{
-    if (!g_test_wave.on) {
-        g_test_wave.value = 0.0f;
-        return 0.0f;
-    }
-
-    if (kTestWave == TestWave::Sweep) {
-        constexpr uint8_t n = sizeof(kSweepFreqs) / sizeof(kSweepFreqs[0]);
-        if (g_test_wave.sweep_t0 == 0u) {
-            g_test_wave.sweep_t0 = k_uptime_get_32();
-        }
-        const uint32_t now = k_uptime_get_32();
-        if (now - g_test_wave.sweep_t0 >= kSweepDwellMs) {
-            g_test_wave.sweep_t0 += kSweepDwellMs;
-            g_test_wave.sweep_idx =
-                static_cast<uint8_t>((g_test_wave.sweep_idx + 1u) % n);
-            LOG_INF("sweep -> %.2f Hz (yaw amp %.4f, pitch amp %.4f)",
-                    (double)kSweepFreqs[g_test_wave.sweep_idx],
-                    (double)TestAmpAt(kSweepFreqs[g_test_wave.sweep_idx], false),
-                    (double)TestAmpAt(kSweepFreqs[g_test_wave.sweep_idx], true));
-        }
-        g_test_wave.freq = kSweepFreqs[g_test_wave.sweep_idx];
-    } else {
-        g_test_wave.freq = kSinFreqHz;
-    }
-
-    g_test_wave.phase += k2Pi * g_test_wave.freq * kDt;
-    if (g_test_wave.phase >= k2Pi) {
-        g_test_wave.phase -= k2Pi;
-    }
-
-    g_test_wave.value = sinf(g_test_wave.phase);
-    return g_test_wave.value;
 }
 
 /// 读取上板指令；链路失效时停机并清除速率前馈。
@@ -885,21 +476,32 @@ static void ReadCommand()
     }
 #endif
 
-    if (auto_aim_now) {
-        g_target.yaw_stick_omega_ff = 0.0f;
+    if (!IdTargetsLocked()) {
+        if (auto_aim_now) {
+            g_target.yaw_stick_omega_ff = 0.0f;
+        } else {
+            g_target.yaw_cmd += msg.comm.yaw_angle * kYawSensitivity;
+            g_target.yaw_stick_omega_ff = msg.comm.yaw_angle * kYawStickRateGain;
+            g_target.pitch_cmd = msg.comm.pitch_angle;
+            g_target.pitch_cmd *= g_target.pitch_cmd < 0.0f ? -kPitchMin : kPitchMax;
+            g_target.pitch_cmd = -g_target.pitch_cmd;
+        }
     } else {
-        g_target.yaw_cmd += msg.comm.yaw_angle * kYawSensitivity;
-        g_target.yaw_stick_omega_ff = msg.comm.yaw_angle * kYawStickRateGain;
-        g_target.pitch_cmd = msg.comm.pitch_angle;
-        g_target.pitch_cmd *= g_target.pitch_cmd < 0.0f ? -kPitchMin : kPitchMax;
-        g_target.pitch_cmd = -g_target.pitch_cmd;
+        g_target.yaw_stick_omega_ff = 0.0f;
     }
 }
 
 /// 由指令生成位置目标；yaw 为累计角，pitch 为绝对角。
 static void UpdateTarget()
 {
-#ifndef CONFIG_WAVE_TEST
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+    if (IdTargetsLocked() && g_id_targets_valid) {
+        g_target.yaw_target = g_id_yaw_hold;
+        g_target.pitch_target = g_id_pitch_hold;
+        g_target.yaw_stick_omega_ff = 0.0f;
+        return;
+    }
+#endif
     if (g_auto_aim.enabled) {
         g_target.yaw_target = g_auto_aim.yaw_angle;
         g_target.pitch_target =
@@ -909,28 +511,6 @@ static void UpdateTarget()
         g_target.pitch_target =
             std::clamp(g_target.pitch_cmd, kPitchMin, kPitchMax);
     }
-#else
-    g_target.yaw_wave_rate = 0.0f;
-    g_target.pitch_wave_rate = 0.0f;
-    g_target.yaw_target = 0.0f;
-    g_target.pitch_target = 0.0f;
-
-    if (kYawWaveformActive || kPitchWaveformActive) {
-        const float wave = WaveShape();
-        const float yaw_amp = TestAmpAt(g_test_wave.freq, false);
-        const float pitch_amp = TestAmpAt(g_test_wave.freq, true);
-        if (kYawWaveformActive && kWaveInject == WaveInject::Rate) {
-            g_target.yaw_wave_rate = yaw_amp * wave;
-        } else if (kYawWaveformActive) {
-            g_target.yaw_target = yaw_amp * wave;
-        }
-        if (kPitchWaveformActive && kWaveInject == WaveInject::Rate) {
-            g_target.pitch_wave_rate = pitch_amp * wave;
-        } else if (kPitchWaveformActive) {
-            g_target.pitch_target = pitch_amp * wave;
-        }
-    }
-#endif
 }
 
 // ==================== 角度反馈 ====================
@@ -1019,7 +599,7 @@ static void UpdateChassisYawRate(const Feedback &yaw_imu_fb,
 
 // ==================== CAN 发送 ====================
 
-static void QueueFrame(Axis &axis, bool cmd)
+static bool QueueFrame(Axis &axis, bool cmd)
 {
     topic::to_can_tx::Message msg {};
     msg.tx_id = axis.motor.GetTxId();
@@ -1035,13 +615,15 @@ static void QueueFrame(Axis &axis, bool cmd)
             LOG_WRN("gimbal tx queue full: %u frames dropped",
                     static_cast<unsigned>(g_drop));
         }
+        return false;
     }
+    return true;
 }
 
 /// 发送一帧使能命令。
 static void RequestEnable(Axis &axis)
 {
-    QueueFrame(axis, true);
+    (void)QueueFrame(axis, true);
 }
 
 #if defined(CONFIG_LATENCY_TRACE)
@@ -1097,6 +679,9 @@ static void FlushTx()
                 LOG_WRN("can3 send fail id=0x%02x (total %u)",
                         static_cast<unsigned>(msg.tx_id), static_cast<unsigned>(g_tx_fail));
             }
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+            atomic_set(&g_id_tx_error, -EIO);
+#endif
         }
         ++sent;
     }
@@ -1159,18 +744,265 @@ static AimFeedforward PitchAutoAimFeedforward()
 
 static float YawOmegaFeedforward()
 {
-#ifdef CONFIG_WAVE_TEST
-    const float stick_ff = 0.0f;
-#else
-    const float stick_ff = g_target.yaw_stick_omega_ff;
-#endif
-    return kYawChassisRateFfGain * g_chassis_yaw.rate + stick_ff;
+    return kYawChassisRateFfGain * g_chassis_yaw.rate +
+           g_target.yaw_stick_omega_ff;
 }
 
 static float YawChassisTorqueFeedforward()
 {
     return -kYawChassisTorqueFfGain * kYawLqr.b * g_chassis_yaw.rate;
 }
+
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+static idb::Measurement IdMeasurement(const DmMotor::Snapshot &snap,
+                                     const Feedback &fb, int8_t sign,
+                                     bool lost, float gravity)
+{
+    return {
+        .angle_deg = static_cast<float>(sign) * snap.radian / kJointRatio * kRadToDeg,
+        .gyro_rad_s = fb.omega,
+        .encoder_deg = static_cast<float>(sign) * snap.radian / kJointRatio * kRadToDeg,
+        .gravity_nm = gravity,
+        .valid = fb.valid && !lost && (snap.err == DmErrorStatus::Enable),
+        .drive_enabled = (snap.err == DmErrorStatus::Enable),
+    };
+}
+
+static void IdReplyReport()
+{
+    const idb::Report r = g_id_bench.GetReport();
+    dbg::Reply("id state=%s fault=%s valid=%u runs=%u gate=%u",
+               idb::StateName(r.state), idb::FaultName(r.fault),
+               r.valid ? 1U : 0U, static_cast<unsigned>(r.run_count),
+               static_cast<unsigned>(r.fail_reason));
+    dbg::Reply("id J=%.6f B=%.6f C=%.6f d=%.6f",
+               static_cast<double>(r.j_kg_m2), static_cast<double>(r.b_nm_s_rad),
+               static_cast<double>(r.coulomb_nm), static_cast<double>(r.bias_nm));
+    dbg::Reply("id VAF=%.2f%% FRFerr=%.2f%% coh=%.4f gyro=%.3f/%.3f sat=%u%%",
+               static_cast<double>(r.vaf_percent),
+               static_cast<double>(r.frf_match_err_pct),
+               static_cast<double>(r.coherence_mean),
+               static_cast<double>(r.gyro_scale),
+               static_cast<double>(r.gyro_corr),
+               static_cast<unsigned>(r.saturation_pct));
+}
+
+static bool IdShellCommand(int argc, char **argv, void *)
+{
+    if (argc == 0 || strcmp(argv[0], "help") == 0) {
+        dbg::Reply("id arm | id start | id abort | id reset | id status");
+        dbg::Reply("arm locks both axes; start injects only after verification");
+        return true;
+    }
+    if (strcmp(argv[0], "status") == 0) {
+        IdReplyReport();
+        return true;
+    }
+
+    IdShellAction action = IdShellAction::None;
+    if (strcmp(argv[0], "arm") == 0) {
+        action = IdShellAction::Arm;
+    } else if (strcmp(argv[0], "start") == 0) {
+        action = IdShellAction::Start;
+    } else if (strcmp(argv[0], "abort") == 0) {
+        action = IdShellAction::Abort;
+    } else if (strcmp(argv[0], "reset") == 0) {
+        action = IdShellAction::Reset;
+    } else {
+        dbg::Reply("unknown id command '%s'", argv[0]);
+        return true;
+    }
+    atomic_set(&g_id_shell_action, static_cast<atomic_val_t>(action));
+    dbg::Reply("id %s queued", argv[0]);
+    return true;
+}
+
+static void IdTxComplete(const device *, int error, void *)
+{
+    if (error != 0) {
+        atomic_set(&g_id_tx_error, error);
+    }
+    atomic_inc(&g_id_tx_done);
+}
+
+static void IdSaveControllerConfig()
+{
+    if (g_id_controller_saved) {
+        return;
+    }
+    g_id_yaw_config = yaw_.controller.GetConfig();
+    g_id_pitch_config = pitch_.controller.GetConfig();
+    g_id_controller_saved = true;
+}
+
+static void IdSetControllerConfig(alg::lqr_eso::Config &cfg)
+{
+    cfg.kI = 0.0f;
+    cfg.tauCoulomb = 0.0f;
+    cfg.tauBiasKi = 0.0f;
+    cfg.esoCompGain = 0.0f;
+    cfg.esoCompEnable = false;
+    cfg.notchEnable = false;
+}
+
+static void IdApplyControllerConfig(const Feedback &yaw_fb,
+                                    const Feedback &pitch_fb)
+{
+    IdSaveControllerConfig();
+    alg::lqr_eso::Config yaw_cfg = g_id_yaw_config;
+    alg::lqr_eso::Config pitch_cfg = g_id_pitch_config;
+    IdSetControllerConfig(yaw_cfg);
+    IdSetControllerConfig(pitch_cfg);
+    yaw_.controller.SetConfig(yaw_cfg);
+    pitch_.controller.SetConfig(pitch_cfg);
+    yaw_.controller.Reset(yaw_fb.ang, yaw_fb.omega);
+    pitch_.controller.Reset(pitch_fb.ang, pitch_fb.omega);
+}
+
+static void IdRestoreControllerConfig(const Feedback &yaw_fb,
+                                      const Feedback &pitch_fb)
+{
+    if (!g_id_controller_saved) {
+        return;
+    }
+    yaw_.controller.SetConfig(g_id_yaw_config);
+    pitch_.controller.SetConfig(g_id_pitch_config);
+    yaw_.controller.Reset(yaw_fb.ang, yaw_fb.omega);
+    pitch_.controller.Reset(pitch_fb.ang, pitch_fb.omega);
+    g_id_controller_saved = false;
+}
+
+static void IdLockTargets(const Feedback &yaw_fb, const Feedback &pitch_fb)
+{
+    g_id_yaw_hold = yaw_fb.ang;
+    g_id_pitch_hold = pitch_fb.ang;
+    g_target.yaw_target = g_id_yaw_hold;
+    g_target.pitch_target = g_id_pitch_hold;
+    g_target.yaw_cmd = g_id_yaw_hold;
+    g_target.pitch_cmd = g_id_pitch_hold;
+    g_target.yaw_stick_omega_ff = 0.0f;
+    g_id_targets_valid = true;
+    g_id_target_locked = true;
+}
+
+static void IdUnlockTargets(const Feedback &yaw_fb, const Feedback &pitch_fb)
+{
+    g_id_target_locked = false;
+    g_id_targets_valid = false;
+    g_target.yaw_cmd = yaw_fb.ang;
+    g_target.pitch_cmd = pitch_fb.ang;
+    g_target.yaw_target = yaw_fb.ang;
+    g_target.pitch_target = pitch_fb.ang;
+}
+
+static idb::Measurement IdSelectedMeasurement(const DmMotor::Snapshot &yaw_snap,
+                                              const DmMotor::Snapshot &pitch_snap,
+                                              const Feedback &yaw_fb,
+                                              const Feedback &pitch_fb,
+                                              bool yaw_lost, bool pitch_lost,
+                                              float pitch_gravity)
+{
+    return IdAxisIsYaw()
+               ? IdMeasurement(yaw_snap, yaw_fb, kYawMotorSign, yaw_lost, 0.0f)
+               : IdMeasurement(pitch_snap, pitch_fb, kPitchMotorSign, pitch_lost,
+                               pitch_gravity);
+}
+
+static void IdHandleShell(const DmMotor::Snapshot &yaw_snap,
+                          const DmMotor::Snapshot &pitch_snap,
+                          const Feedback &yaw_fb, const Feedback &pitch_fb,
+                          bool yaw_lost, bool pitch_lost, float pitch_gravity,
+                          float dt_s)
+{
+    const auto action =
+        static_cast<IdShellAction>(atomic_set(&g_id_shell_action,
+                                              static_cast<atomic_val_t>(
+                                                  IdShellAction::None)));
+    const idb::Measurement selected =
+        IdSelectedMeasurement(yaw_snap, pitch_snap, yaw_fb, pitch_fb,
+                              yaw_lost, pitch_lost, pitch_gravity);
+    const bool both_ready =
+        yaw_fb.valid && pitch_fb.valid && !yaw_lost && !pitch_lost &&
+        yaw_snap.err == DmErrorStatus::Enable &&
+        pitch_snap.err == DmErrorStatus::Enable;
+    switch (action) {
+    case IdShellAction::Arm:
+        if (gimbal_stop || g_auto_aim.enabled || !selected.valid || !both_ready) {
+            dbg::Reply("id arm refused: stop/auto-aim/feedback not safe");
+            break;
+        }
+        if (g_id_bench.Arm()) {
+            IdLockTargets(yaw_fb, pitch_fb);
+            g_id_armed_at_ms = k_uptime_get();
+            dbg::Reply("id armed; verify axis limits, then send 'id start'");
+        } else {
+            dbg::Reply("id arm refused: state=%s",
+                       idb::StateName(g_id_bench.GetState()));
+        }
+        break;
+    case IdShellAction::Start:
+        if (!selected.valid || !both_ready || gimbal_stop || g_auto_aim.enabled) {
+            g_id_bench.Abort(idb::Fault::InvalidFeedback);
+            dbg::Reply("id start refused: safety gate failed");
+            break;
+        }
+        IdApplyControllerConfig(yaw_fb, pitch_fb);
+        if (g_id_bench.Start(selected, dt_s)) {
+            atomic_set(&g_id_tx_error, 0);
+            g_id_last_tx_done = atomic_get(&g_id_tx_done);
+            g_id_tx_idle_ticks = 0;
+            g_id_log_start_ms = k_uptime_get_32();
+            g_id_last_drop = vofa::DropCount();
+            dbg::Reply("id starting: 40 ms PRBS, limit %.3f N.m",
+                       static_cast<double>(kIdTorqueLimit));
+        } else {
+            g_id_bench.Abort(idb::Fault::InvalidFeedback);
+            IdRestoreControllerConfig(yaw_fb, pitch_fb);
+            dbg::Reply("id start refused: run stability/rate gate failed");
+        }
+        break;
+    case IdShellAction::Abort:
+        g_id_bench.Abort(idb::Fault::UserAbort);
+        IdRestoreControllerConfig(yaw_fb, pitch_fb);
+        dbg::Reply("id aborted; both axes held at zero");
+        break;
+    case IdShellAction::Reset:
+        if (g_id_bench.IsActive()) {
+            g_id_bench.Abort(idb::Fault::UserAbort);
+        }
+        IdRestoreControllerConfig(yaw_fb, pitch_fb);
+        (void)g_id_bench.Reset();
+        IdUnlockTargets(yaw_fb, pitch_fb);
+        yaw_.controller.Reset(yaw_fb.ang, yaw_fb.omega);
+        pitch_.controller.Reset(pitch_fb.ang, pitch_fb.omega);
+        dbg::Reply("id reset; normal control restored");
+        break;
+    case IdShellAction::None:
+        break;
+    }
+
+    if ((g_id_bench.IsActive() || g_id_bench.IsArmed()) && gimbal_stop) {
+        g_id_bench.Abort(idb::Fault::RemoteStop);
+        IdRestoreControllerConfig(yaw_fb, pitch_fb);
+        LOG_ERR("gimbal identification aborted by remote stop");
+    }
+    if ((g_id_bench.IsActive() || g_id_bench.IsArmed()) && g_auto_aim.enabled) {
+        g_id_bench.Abort(idb::Fault::ModeChange);
+        IdRestoreControllerConfig(yaw_fb, pitch_fb);
+        LOG_ERR("gimbal identification aborted by auto-aim mode");
+    }
+    if (g_id_bench.IsActive() && !both_ready) {
+        g_id_bench.Abort(idb::Fault::InvalidFeedback);
+        IdRestoreControllerConfig(yaw_fb, pitch_fb);
+        LOG_ERR("gimbal identification aborted by feedback/drive fault");
+    }
+    if (g_id_bench.IsArmed() &&
+        k_uptime_get() - g_id_armed_at_ms > kIdArmTimeoutMs) {
+        g_id_bench.Abort(idb::Fault::ArmTimeout);
+        dbg::Reply("id armed timeout; send 'id reset'");
+    }
+}
+#endif
 
 /// 单轴状态管理、LQR 计算与电机输出。
 static void ProcessAxis(Axis &axis, AxisState &st, int8_t sign,
@@ -1181,7 +1013,7 @@ static void ProcessAxis(Axis &axis, AxisState &st, int8_t sign,
                         float omega_ff = 0.0f,
                         float alpha_ff = 0.0f,
                         float tau_ff = 0.0f,
-                        bool open_pos_loop = false)
+                        float dt = 0.001f)
 {
     const bool enabled = (snap.err == DmErrorStatus::Enable);
 
@@ -1209,9 +1041,10 @@ static void ProcessAxis(Axis &axis, AxisState &st, int8_t sign,
         }
     }
     const bool stop_release = st.stop_prev && !stop;
-    const bool align_edge = (enabled && !st.enabled_prev) ||
+    const bool align_edge = !IdTargetsLocked() &&
+                            ((enabled && !st.enabled_prev) ||
                             (enabled && fb.valid &&
-                             (!st.fb_valid_prev || stop_release || lost_release || auto_aim_off));
+                             (!st.fb_valid_prev || stop_release || lost_release || auto_aim_off)));
     if (align_edge) {
         if (fb.valid) {
             target_angle = fb.ang;
@@ -1247,7 +1080,8 @@ static void ProcessAxis(Axis &axis, AxisState &st, int8_t sign,
             RequestEnable(axis);
         } else if (!lost) {
             axis.motor.SetTargetTorque(0.0f);   // 0 力矩控制帧：纯喂狗，不驱动
-            QueueFrame(axis, false);
+            output.tau_wire = axis.motor.QuantizeTorqueNm(0.0f);
+            (void)QueueFrame(axis, false);
         }
         return;
     }
@@ -1258,23 +1092,10 @@ static void ProcessAxis(Axis &axis, AxisState &st, int8_t sign,
     {
         output = {};
         axis.motor.SetTargetTorque(0.0f);
-        QueueFrame(axis, false);
+        output.tau_wire = axis.motor.QuantizeTorqueNm(0.0f);
+        output.queued = QueueFrame(axis, false);
         return;
     }
-
-#ifdef CONFIG_WAVE_TEST
-    const bool waveform_test_active =
-        yaw_axis ? kYawWaveformActive : kPitchWaveformActive;
-    if (align_edge && fb.valid) {
-        st.wave_base_angle = fb.ang;
-    } else if (waveform_test_active && !open_pos_loop) {
-        if (yaw_axis) {
-            target_angle += st.wave_base_angle;
-        } else {
-            target_angle = std::clamp(target_angle, kPitchMin, kPitchMax);
-        }
-    }
-#endif
 
     const float omega_fb = st.omega_lpf.Update(fb.omega);
     const alg::lqr_eso::Feedback lqr_fb {
@@ -1284,16 +1105,29 @@ static void ProcessAxis(Axis &axis, AxisState &st, int8_t sign,
         .valid = true,
     };
     const alg::lqr_eso::Reference lqr_ref {
-        .theta = open_pos_loop ? fb.ang : target_angle,
+        .theta = target_angle,
         .omega = std::clamp(omega_ff, -kMaxOmegaRef, kMaxOmegaRef),
-        .alpha = open_pos_loop ? 0.0f : alpha_ff,
+        .alpha = alpha_ff,
         .tauFf = tau_ff,
     };
-    output.lqr = axis.controller.Calc(lqr_fb, lqr_ref, kDt);
+    output.lqr = axis.controller.Calc(lqr_fb, lqr_ref, dt);
     output.torque = static_cast<float>(sign) * output.lqr.tauCmd;
+    output.tau_base = output.torque;
+    output.tau_prbs = 0.0f;
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+    if ((IdAxisIsYaw() == yaw_axis) && g_id_bench.IsActive()) {
+        const idb::Measurement measurement =
+            IdMeasurement(snap, fb, sign, lost, tau_ff);
+        const idb::Command command =
+            g_id_bench.Apply(output.tau_base, measurement, dt);
+        output.torque = std::clamp(command.torque_nm, -kIdTorqueLimit, kIdTorqueLimit);
+        output.tau_prbs = output.torque - output.tau_base;
+    }
+#endif
 
     axis.motor.SetTargetTorque(output.torque);
-    QueueFrame(axis, false);
+    output.tau_wire = axis.motor.QuantizeTorqueNm(output.torque);
+    output.queued = QueueFrame(axis, false);
 }
 
 // ==================== 对外发布 ====================
@@ -1313,9 +1147,9 @@ static void PublishAngles(const Feedback &yaw_fb, const Feedback &pitch_fb,
 }
 
 static void VofaPublish(const DmMotor::Snapshot &snap,
-                        const Feedback &fb, float rate_ref, float sign,
+                        const Feedback &fb, float sign,
                         const AxisOutput &output, const AxisState &state,
-                        float gravity, float test_phase, uint8_t step_index)
+                        float gravity, bool yaw_axis)
 {
     if (++g_loop.vofa_div != kVofaDiv)
     {
@@ -1324,32 +1158,6 @@ static void VofaPublish(const DmMotor::Snapshot &snap,
     g_loop.vofa_div = 0;
 
     const float tau_measured = sign * snap.torque;
-#if defined(CONFIG_WAVE_TEST)
-    // ch0..15: 时间, LQR目标角, 实测角, 反馈角速度, 速率给定,
-    // 实测力矩, 重力前馈, 修正力矩, tauLqr, tauFf, tauEso, 输出力矩,
-    // 低通角速度, 编码器角速度, 测试状态, 台阶序号
-    const float frame[] = {
-        static_cast<float>(k_uptime_get_32()) * 1e-3f,
-        output.lqr.thetaRef * kRadToDeg,
-        fb.ang * kRadToDeg,
-        fb.omega * kRadToDeg,
-        rate_ref * kRadToDeg,
-        tau_measured,
-        gravity,
-        tau_measured - gravity,
-        output.lqr.tauLqr,
-        output.lqr.tauFf,
-        output.lqr.tauEso,
-        output.torque,
-        state.omega_lpf.GetOutput() * kRadToDeg,
-        sign * snap.omega / kJointRatio * kRadToDeg,
-        test_phase,
-        static_cast<float>(step_index),
-    };
-#else
-    (void)test_phase;
-    (void)step_index;
-
     float shot_seq = 0.0f;
 #if defined(CONFIG_TRD_REFEREE)
     static topic::referee_to::ShootMessage shot {};
@@ -1385,25 +1193,31 @@ static void VofaPublish(const DmMotor::Snapshot &snap,
             (output.lqr.hardLimit ? 0x20u : 0u) |
             (output.lqr.slewLimit ? 0x40u : 0u));
 
-    // 自动锁敌 pitch 跟随诊断。角度/deg，角速度/deg/s，角加速度/deg/s²，
-    // 力矩/N·m，时间/s。
+    // 自瞄单轴跟随诊断（yaw 或 pitch）。角度/deg，角速度/deg/s，
+    // 角加速度/deg/s²，力矩/N·m，时间/s。
     // ch0..24: 时间, 视觉原始目标角, LQR参考角, IMU实测角, 电机编码器角,
     // 角误差, 视觉原始角速度, LQR参考角速度, IMU角速度, 编码器角速度,
     // 视觉原始角加速度, LQR参考角加速度, 重力前馈, 总前馈力矩,
     // LQR修正力矩, 积分力矩, ESO补偿, 偏置补偿, 最终输出力矩, 电机反馈力矩,
     // 自瞄状态位, 控制器状态位, 本秒环超时数, 本秒最大执行tick
+    const float vision_angle =
+        yaw_axis ? g_auto_aim.yaw_angle : g_auto_aim.pitch_angle;
+    const float vision_omega =
+        yaw_axis ? g_auto_aim.yaw_omega : g_auto_aim.pitch_omega;
+    const float vision_accl =
+        yaw_axis ? g_auto_aim.yaw_accl : g_auto_aim.pitch_accl;
     const float frame[] = {
         static_cast<float>(k_uptime_get_32()) * 1e-3f,
-        g_auto_aim.pitch_angle * kRadToDeg,
+        vision_angle * kRadToDeg,
         output.lqr.thetaRef * kRadToDeg,
         fb.ang * kRadToDeg,
         sign * snap.radian / kJointRatio * kRadToDeg,
         (output.lqr.thetaRef - fb.ang) * kRadToDeg,
-        g_auto_aim.pitch_omega * kRadToDeg,
+        vision_omega * kRadToDeg,
         output.lqr.omegaRef * kRadToDeg,
         fb.omega * kRadToDeg,
         sign * snap.omega / kJointRatio * kRadToDeg,
-        g_auto_aim.pitch_accl * kRadToDeg,
+        vision_accl * kRadToDeg,
         output.lqr.alphaRef * kRadToDeg,
         gravity,
         output.lqr.tauFf,
@@ -1419,23 +1233,54 @@ static void VofaPublish(const DmMotor::Snapshot &snap,
         static_cast<float>(g_loop.body_max),
         shot_seq,
     };
-#endif
-#if defined(CONFIG_WAVE_TEST)
-    static_assert(sizeof(frame) / sizeof(frame[0]) == 16,
-                  "test VOFA frame must contain exactly 16 channels");
-#else
     static_assert(sizeof(frame) / sizeof(frame[0]) == 25,
-                  "pitch diagnostic VOFA frame must contain exactly 25 channels");
-#endif
+                  "diagnostic VOFA frame must contain exactly 25 channels");
 
     vofa::Send(frame, sizeof(frame) / sizeof(frame[0]));
 }
+
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+static void IdVofaPublish(const DmMotor::Snapshot &snap,
+                          const idb::Measurement &measurement,
+                          const AxisOutput &output, float sign, float dt_s,
+                          float feedback_age_us, float feedback_seq)
+{
+    const idb::Report report = g_id_bench.GetReport();
+    const float time_s =
+        static_cast<float>(k_uptime_get_32() - g_id_log_start_ms) * 1e-3f;
+    const float frame[] = {
+        time_s,
+        measurement.angle_deg,
+        measurement.gyro_rad_s,
+        measurement.encoder_deg,
+        sign * static_cast<float>(snap.torque),
+        output.tau_base,
+        output.tau_prbs,
+        output.torque,
+        output.tau_wire,
+        measurement.gravity_nm,
+        dt_s * 1e6f,
+        static_cast<float>(g_id_bench.GetState()),
+        static_cast<float>(g_id_bench.GetFault()),
+        report.coherence_mean,
+        static_cast<float>(report.saturation_pct),
+        feedback_age_us,
+        feedback_seq,
+    };
+    static_assert(sizeof(frame) / sizeof(frame[0]) == 17,
+                  "identification log schema must remain 17 channels");
+    vofa::Send(frame, sizeof(frame) / sizeof(frame[0]));
+}
+#endif
 
 /// 1 ms 固定周期主循环，按绝对截止时刻调度。
 static void Task(void*, void*, void*)
 {
     const int64_t period = k_ms_to_ticks_ceil64(kPeriodMs);
     int64_t deadline = k_uptime_ticks() + period;   // 下一个周期的绝对截止 tick
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+    uint32_t last_cycles = k_cycle_get_32();
+#endif
 
     for (;;)
     {
@@ -1443,6 +1288,15 @@ static void Task(void*, void*, void*)
         wdg_health::Mark(wdg_health::Service::Gimbal);
 #endif
         const int64_t body_t0 = k_uptime_ticks();
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+        const uint32_t now_cycles = k_cycle_get_32();
+        const uint32_t dt_us = k_cyc_to_us_floor32(now_cycles - last_cycles);
+        last_cycles = now_cycles;
+        const float measured_dt = static_cast<float>(dt_us > 0U ? dt_us : 1U) * 1e-6f;
+        const float control_dt = measured_dt;
+#else
+        constexpr float control_dt = kDt;
+#endif
 
         ++g_loop.iters;
         if (k_uptime_get_32() - g_loop.last_ms >= 1000u) {
@@ -1453,7 +1307,6 @@ static void Task(void*, void*, void*)
         }
 
         ReadCommand();
-        UpdateTarget();
 
         const auto yaw_snap   = yaw_.motor.ReadAll();
         const auto pitch_snap = pitch_.motor.ReadAll();
@@ -1473,173 +1326,138 @@ static void Task(void*, void*, void*)
         g_yaw_aim_ff = YawAutoAimFeedforward();
         g_pitch_aim_ff = PitchAutoAimFeedforward();
 
-        const bool yaw_test_ready =
-            (yaw_snap.err == DmErrorStatus::Enable) &&
-            yaw_fb.valid && !yaw_lost && !gimbal_stop;
-        const bool yaw_test_reset =
-            !g_yaw_state.enabled_prev ||
-            !g_yaw_state.fb_valid_prev ||
-            g_yaw_state.stop_prev ||
-            g_yaw_state.lost_prev;
-        float yaw_omega_ff;
-        float yaw_alpha_ff;
-        float yaw_tau_ff;
-        bool yaw_open_pos_loop = false;
-        StepPhase yaw_step_phase = StepPhase::Inactive;
-        if (kYawStepsActive) {
-            const float command =
-                GenerateSteps(g_yaw_state, yaw_fb, kYawStepProfile,
-                              kStepRateInject, yaw_test_ready, yaw_test_reset);
-            yaw_step_phase = g_yaw_state.steps.phase;
-            if (kStepRateInject) {
-                g_target.yaw_wave_rate = command;
-                yaw_omega_ff = kYawFeedforwardEnable ? command : 0.0f;
-                yaw_open_pos_loop = true;
-            } else {
-                g_target.yaw_target = command;
-                yaw_omega_ff = 0.0f;
-            }
-            yaw_alpha_ff = 0.0f;
-            yaw_tau_ff = 0.0f;
-        } else if (kYawWaveformActive) {
-            yaw_omega_ff =
-                kYawFeedforwardEnable ? g_target.yaw_wave_rate : 0.0f;
-            yaw_alpha_ff = 0.0f;
-            yaw_tau_ff = 0.0f;
-            yaw_open_pos_loop = kWaveInject == WaveInject::Rate;
-        } else if (kWaveTestActive) {
-            g_target.yaw_target =
-                TestHoldAngle(g_yaw_state, yaw_fb, yaw_test_ready, yaw_test_reset);
-            yaw_omega_ff = 0.0f;
-            yaw_alpha_ff = 0.0f;
-            yaw_tau_ff = 0.0f;
-        } else {
-            yaw_omega_ff =
-                kYawFeedforwardEnable
-                    ? YawOmegaFeedforward() + g_target.yaw_wave_rate +
-                          g_yaw_aim_ff.omega
-                    : 0.0f;
-            yaw_alpha_ff =
-                kYawFeedforwardEnable ? g_yaw_aim_ff.alpha : 0.0f;
-            yaw_tau_ff =
-                kYawFeedforwardEnable ? g_chassis_yaw.torque : 0.0f;
-        }
-        float pitch_omega_ff;
-        float pitch_alpha_ff;
-        bool pitch_open_pos_loop = false;
-        PitchWavePhase pitch_wave_phase = PitchWavePhase::Inactive;
-        StepPhase pitch_step_phase = StepPhase::Inactive;
-        const bool pitch_test_ready =
-            (pitch_snap.err == DmErrorStatus::Enable) &&
-            pitch_fb.valid && !pitch_lost && !gimbal_stop;
-        const bool pitch_test_reset =
-            !g_pitch_state.enabled_prev ||
-            !g_pitch_state.fb_valid_prev ||
-            g_pitch_state.stop_prev ||
-            g_pitch_state.lost_prev;
-        if (kPitchStepsActive) {
-            const float command =
-                GenerateSteps(g_pitch_state, pitch_fb, kPitchStepProfile,
-                              kStepRateInject, pitch_test_ready, pitch_test_reset);
-            pitch_step_phase = g_pitch_state.steps.phase;
-            if (kStepRateInject) {
-                g_target.pitch_wave_rate = command;
-                pitch_omega_ff =
-                    kPitchFeedforwardEnable ? command : 0.0f;
-                pitch_open_pos_loop = true;
-            } else {
-                g_target.pitch_target = command;
-                pitch_omega_ff = 0.0f;
-            }
-            pitch_alpha_ff = 0.0f;
-        } else if (kPitchWaveformActive) {
-            pitch_wave_phase =
-                UpdatePitchWave(pitch_fb, pitch_test_ready, pitch_test_reset);
-            if (pitch_wave_phase == PitchWavePhase::Inject) {
-                pitch_omega_ff =
-                    kPitchFeedforwardEnable ? g_target.pitch_wave_rate : 0.0f;
-                pitch_open_pos_loop = kWaveInject == WaveInject::Rate;
-            } else {
-                g_target.pitch_target = 0.0f;
-                pitch_omega_ff = 0.0f;
-                pitch_open_pos_loop = false;
-            }
-            pitch_alpha_ff = 0.0f;
-        } else if (kWaveTestActive) {
-            g_target.pitch_target =
-                TestHoldAngle(g_pitch_state, pitch_fb,
-                              pitch_test_ready, pitch_test_reset);
-            pitch_omega_ff = 0.0f;
-            pitch_alpha_ff = 0.0f;
-        } else {
-            pitch_omega_ff =
-                kPitchFeedforwardEnable
-                    ? g_pitch_aim_ff.omega + g_target.pitch_wave_rate
-                    : 0.0f;
-            pitch_alpha_ff =
-                kPitchFeedforwardEnable ? g_pitch_aim_ff.alpha : 0.0f;
-        }
-        const float pitch_tau_ff =
-            kPitchFeedforwardEnable ? PitchGravityFeedforward(pitch_fb.ang) : 0.0f;
-        const bool yaw_test_stop =
-            gimbal_stop ||
-            (kYawStepsActive && yaw_step_phase == StepPhase::Abort);
-        const bool pitch_test_stop =
-            gimbal_stop ||
-            (kPitchWaveformActive && pitch_wave_phase == PitchWavePhase::Abort) ||
-            (kPitchStepsActive && pitch_step_phase == StepPhase::Abort);
+        const float yaw_omega_ff =
+            kYawFeedforwardEnable ? YawOmegaFeedforward() + g_yaw_aim_ff.omega : 0.0f;
+        const float yaw_alpha_ff =
+            kYawFeedforwardEnable ? g_yaw_aim_ff.alpha : 0.0f;
+        const float yaw_tau_ff =
+            kYawFeedforwardEnable ? g_chassis_yaw.torque : 0.0f;
+        const float pitch_omega_ff =
+            kPitchFeedforwardEnable ? g_pitch_aim_ff.omega : 0.0f;
+        const float pitch_alpha_ff =
+            kPitchFeedforwardEnable ? g_pitch_aim_ff.alpha : 0.0f;
+        const float pitch_gravity = PitchGravityFeedforward(pitch_fb.ang);
+        const float pitch_tau_ff = kPitchFeedforwardEnable ? pitch_gravity : 0.0f;
 
-        ProcessAxis(yaw_,   g_yaw_state,   kYawMotorSign,
-                    g_target.yaw_target, yaw_fb, yaw_test_stop, yaw_lost,
-                    g_auto_aim.off_edge, yaw_snap,
-                    true, g_yaw_output,
-                    yaw_omega_ff,
-                    yaw_alpha_ff,
-                    yaw_tau_ff,
-                    yaw_open_pos_loop);
+        bool id_zero = false;
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+        bool id_was_active = false;
+        IdHandleShell(yaw_snap, pitch_snap, yaw_fb, pitch_fb, yaw_lost,
+                      pitch_lost, pitch_gravity, control_dt);
+        id_was_active = g_id_bench.IsActive();
+        id_zero = g_id_bench.HoldsZero();
+#endif
+
+        UpdateTarget();
+
+        const bool control_stop = gimbal_stop || id_zero;
+        bool yaw_control_stop = control_stop;
+        bool pitch_control_stop = control_stop;
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+        if (g_id_bench.IsActive()) {
+            yaw_control_stop = control_stop || !IdAxisIsYaw();
+            pitch_control_stop = control_stop || IdAxisIsYaw();
+        }
+#endif
+        ProcessAxis(yaw_, g_yaw_state, kYawMotorSign,
+                    g_target.yaw_target, yaw_fb, yaw_control_stop, yaw_lost,
+                    g_auto_aim.off_edge, yaw_snap, true, g_yaw_output,
+                    yaw_omega_ff, yaw_alpha_ff, yaw_tau_ff, control_dt);
         ProcessAxis(pitch_, g_pitch_state, kPitchMotorSign,
-                    g_target.pitch_target, pitch_fb, pitch_test_stop, pitch_lost,
-                    g_auto_aim.off_edge, pitch_snap,
-                    false, g_pitch_output,
-                    pitch_omega_ff,
-                    pitch_alpha_ff,
-                    pitch_tau_ff,
-                    pitch_open_pos_loop);
+                    g_target.pitch_target, pitch_fb, pitch_control_stop, pitch_lost,
+                    g_auto_aim.off_edge, pitch_snap, false, g_pitch_output,
+                    pitch_omega_ff, pitch_alpha_ff, pitch_tau_ff, control_dt);
 
         FlushTx();
 
-        float test_phase = 0.0f;
-        uint8_t test_step_index = 0;
-        if (kVofaYawTest) {
-            if (kYawWaveformActive) {
-                test_phase = static_cast<float>(PitchWavePhase::Inject);
-            } else {
-                test_phase = static_cast<float>(yaw_step_phase);
-                test_step_index = g_yaw_state.steps.step_index;
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+        const idb::Measurement id_measurement =
+            IdSelectedMeasurement(yaw_snap, pitch_snap, yaw_fb, pitch_fb,
+                                  yaw_lost, pitch_lost, pitch_gravity);
+        const AxisOutput &id_output = IdAxisIsYaw() ? g_yaw_output : g_pitch_output;
+        if (g_id_bench.IsActive()) {
+            const uint32_t tx_done = atomic_get(&g_id_tx_done);
+            if (tx_done != g_id_last_tx_done) {
+                g_id_last_tx_done = tx_done;
+                g_id_tx_idle_ticks = 0;
+            } else if (++g_id_tx_idle_ticks >= 2U) {
+                g_id_bench.Abort(idb::Fault::StepTimeout);
             }
-        } else {
-            if (kPitchWaveformActive) {
-                test_phase = static_cast<float>(pitch_wave_phase);
-            } else {
-                test_phase = static_cast<float>(pitch_step_phase);
-                test_step_index = g_pitch_state.steps.step_index;
+
+            const int tx_error = atomic_get(&g_id_tx_error);
+            if (!g_yaw_output.queued || !g_pitch_output.queued || tx_error != 0) {
+                g_id_bench.Abort(idb::Fault::SendFailure);
+            } else if (g_id_bench.IsActive()) {
+                g_id_bench.Update(id_output.tau_wire, id_measurement, control_dt);
             }
         }
-        if (kVofaYawTest) {
-            VofaPublish(yaw_snap, yaw_fb, yaw_omega_ff,
-                        static_cast<float>(kYawMotorSign),
-                        g_yaw_output, g_yaw_state, 0.0f,
-                        test_phase, test_step_index);
+
+        if (g_id_bench.GetState() == idb::State::Complete ||
+            g_id_bench.GetState() == idb::State::Aborted ||
+            g_id_bench.GetState() == idb::State::Fault) {
+            IdRestoreControllerConfig(yaw_fb, pitch_fb);
+            if (id_was_active) {
+                const idb::Report report = g_id_bench.GetReport();
+                LOG_INF("gimbal id end state=%s fault=%s valid=%u J=%.6f B=%.6f "
+                        "C=%.6f VAF=%.2f%% FRFerr=%.2f%% gate=%u",
+                        idb::StateName(report.state), idb::FaultName(report.fault),
+                        report.valid ? 1U : 0U,
+                        static_cast<double>(report.j_kg_m2),
+                        static_cast<double>(report.b_nm_s_rad),
+                        static_cast<double>(report.coulomb_nm),
+                        static_cast<double>(report.vaf_percent),
+                        static_cast<double>(report.frf_match_err_pct),
+                        static_cast<unsigned>(report.fail_reason));
+                LOG_INF("gimbal id quality coh=%.4f gyro=%.3f corr=%.3f sat=%u%%",
+                        static_cast<double>(report.coherence_mean),
+                        static_cast<double>(report.gyro_scale),
+                        static_cast<double>(report.gyro_corr),
+                        static_cast<unsigned>(report.saturation_pct));
+            }
+        }
+
+        const uint32_t drops = vofa::DropCount();
+        if (g_id_bench.IsActive() && drops != g_id_last_drop) {
+            g_id_bench.Abort(idb::Fault::LogOverflow);
+            IdRestoreControllerConfig(yaw_fb, pitch_fb);
+        }
+        g_id_last_drop = drops;
+
+        if (id_was_active || g_id_bench.IsActive()) {
+            IdVofaPublish(IdAxisIsYaw() ? yaw_snap : pitch_snap,
+                          id_measurement, id_output,
+                          static_cast<float>(IdAxisIsYaw() ? kYawMotorSign
+                                                          : kPitchMotorSign),
+                          control_dt,
+                          static_cast<float>(k_cyc_to_us_floor32(
+                              now_cycles -
+                              (IdAxisIsYaw() ? g_rx.yaw_cycles : g_rx.pitch_cycles))),
+                          static_cast<float>(IdAxisIsYaw() ? g_rx.yaw_seq
+                                                          : g_rx.pitch_seq));
+        }
+#endif
+
+        if (
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+            (id_was_active || g_id_bench.IsActive()) ? false :
+#endif
+            kVofaYawPublish
+        ) {
+            VofaPublish(yaw_snap, yaw_fb, static_cast<float>(kYawMotorSign),
+                        g_yaw_output, g_yaw_state, 0.0f, true);
+#if !defined(CONFIG_TRD_GIMBAL_ID_BENCH)
         } else {
-            VofaPublish(pitch_snap, pitch_fb, pitch_omega_ff,
-                        static_cast<float>(kPitchMotorSign),
-                        g_pitch_output, g_pitch_state,
-                        PitchGravityFeedforward(pitch_fb.ang),
-                        test_phase, test_step_index);
+            VofaPublish(pitch_snap, pitch_fb, static_cast<float>(kPitchMotorSign),
+                        g_pitch_output, g_pitch_state, pitch_gravity, false);
+#else
+        } else if (!id_was_active && !g_id_bench.IsActive()) {
+            VofaPublish(pitch_snap, pitch_fb, static_cast<float>(kPitchMotorSign),
+                        g_pitch_output, g_pitch_state, pitch_gravity, false);
+#endif
         }
 
         const float yaw_relative =
-            kYawMotorSign * yaw_snap.radian / kJointRatio;
+            kYawMotorSign * (yaw_snap.radian - kYawZeroRad) / kJointRatio;
         PublishAngles(yaw_fb, pitch_fb, yaw_relative,
                       (yaw_snap.err == DmErrorStatus::Enable) && !yaw_lost);
 
@@ -1700,12 +1518,6 @@ static alg::lqr_eso::Config MakeLqrConfig(const LqrTuning &tuning)
     cfg.notchCenterHz = tuning.notchCenterHz;
     cfg.notchQ = tuning.notchQ;
     cfg.notchDepthDb = tuning.notchDepthDb;
-    if (kWaveSteps && kStepRateInject) {
-        cfg.kOmega = kStepRateKOmega;
-        cfg.esoCompEnable = false;
-        cfg.esoCompGain = 0.0f;
-        cfg.notchEnable = false;
-    }
     cfg.tauMeasLpf = 0.1f;
     cfg.softLimit = kTorqueLimit;
     cfg.tauMin = -kTorqueLimit;
@@ -1727,17 +1539,24 @@ bool thread_init()
         return false;
     }
     can3.SetRxCallback(user_can3_rx_callback);
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+    atomic_set(&g_id_shell_action, static_cast<atomic_val_t>(IdShellAction::None));
+    atomic_set(&g_id_tx_done, 0);
+    atomic_set(&g_id_tx_error, 0);
+    can3.SetTxCallback(IdTxComplete);
+    if (!g_id_bench.Init(IdAxisIsYaw() ? idb::Axis::Yaw : idb::Axis::Pitch,
+                         kIdTorqueLimit) ||
+        !dbg::RegisterCommand("id", IdShellCommand)) {
+        LOG_ERR("gimbal identification bench init failed");
+        return false;
+    }
+#endif
 
     InitMotor(yaw_, kYawCanId, kYawMasterId);
     yaw_.controller.Init(MakeLqrConfig(kYawLqr));
 
     InitMotor(pitch_, kPitchCanId, kPitchMasterId);
     pitch_.controller.Init(MakeLqrConfig(kPitchLqr));
-
-    if (kWaveSteps && kStepRateInject) {
-        LOG_INF("rate steps: kOmega=%.1f, ESO compensation and notch disabled",
-                (double)kStepRateKOmega);
-    }
 
     g_yaw_state.omega_lpf.Init(kYawOmegaLpfHz, kDt);
     g_pitch_state.omega_lpf.Init(kPitchOmegaLpfHz, kDt);
@@ -1761,6 +1580,12 @@ bool thread_init()
             static_cast<unsigned>(kPitchCanId), static_cast<unsigned>(kPitchMasterId),
             FbName(kYawPosFb), FbName(kYawRateFb), FbName(kPitchPosFb), FbName(kPitchRateFb),
             static_cast<unsigned>(kPeriodMs));
+#if defined(CONFIG_TRD_GIMBAL_ID_BENCH)
+    LOG_WRN("hardware identification bench enabled: %s, limit %.3f N.m; "
+            "use RTT commands id arm/start/abort/reset",
+            IdAxisIsYaw() ? "yaw" : "pitch",
+            static_cast<double>(kIdTorqueLimit));
+#endif
     return true;
 }
 
@@ -1772,10 +1597,14 @@ bool thread_start()
 
 // CAN 中断先记录帧到达时刻，再交给电机驱动解析。
 CAN_RX_HANDLER(GIMBAL_RX, kYawMasterId, [](uint8_t *data) {
+    g_rx.yaw_cycles = k_cycle_get_32();
+    ++g_rx.yaw_seq;
     g_rx.yaw_ms = k_uptime_get_32();
     yaw_.motor.CanCpltRxCallback(data);
 }, yaw);
 CAN_RX_HANDLER(GIMBAL_RX, kPitchMasterId, [](uint8_t *data) {
+    g_rx.pitch_cycles = k_cycle_get_32();
+    ++g_rx.pitch_seq;
     g_rx.pitch_ms = k_uptime_get_32();
     pitch_.motor.CanCpltRxCallback(data);
 }, pitch);
