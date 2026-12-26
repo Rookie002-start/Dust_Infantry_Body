@@ -29,6 +29,7 @@ HPM 板级与 SoC 支持。
 
 - STM32H723VGT6：板卡 `stm32h723vgt6`，下板配置 `board_dm_mc02`。
 - HPM5361：板卡 `hpm5361icb`。
+- HPM5E31IGN1：复用 SDK 板卡 `hpm5e3y`，下板配置 `hpm5e31`。
 - STM32F407：板卡 `stm32f407igh6`，下板配置 `board_rm_c`。
 
 ## 主要业务线程
@@ -54,12 +55,35 @@ west build -p always -b stm32h723vgt6 -d build -- -DBOARD_CFG=board_dm_mc02
 west build -p always -b hpm5361icb -d build -- -DBOARD_CFG=hpm5361icb
 ```
 
+HPM5E31 配置复用 `sdk_glue_user` 的 `hpm5e3y` 板卡定义和 XPI 启动配置：
+
+```bash
+west build -p always -b hpm5e3y -d build/hpm5e31 -- -DBOARD_CFG=hpm5e31
+```
+
+| 接口 | 固件默认分配 |
+| --- | --- |
+| H9 / CAN0 | PC00 TX、PC01 RX（1 Mbps） |
+| H6 / CAN1 | PC05 TX、PC04 RX；`inter-can`（1 Mbps / 2 Mbps CAN FD） |
+| H7 / CAN2 | PD08 TX、PD09 RX；`user-can3`（1 Mbps） |
+| H8 / CAN3 | PD15 TX、PD14 RX；`user-can1`（1 Mbps） |
+| 调试口 / UART0 | 控制台，115200 baud |
+| H1 / DBUS | `remote-uart`（UART5 RX，PA22） |
+| H10 / UART6 | `vofa-uart`，921600 baud（PC24 TX、PC25 RX） |
+| 板载 ICM-42688P | SPI3（PC20–PC23）、PC18（INT1）、PD04（PWM0 CH4 加热） |
+| 板载蜂鸣器 | PF01（PWM0 CH1） |
+
+CAN 总线用途是固件分配，接线前请核对实际线束。DBUS 接收线程默认关闭，可在
+构建时加 `-DCONFIG_TRD_REMOTE=y` 启用。不启用 USB、以太网和 WS2812B。
+
 ## 烧录与调试
 
 ```bash
 ./flash.sh jlink        # J-Link
 ./flash.sh dap-cmsis    # CMSIS-DAP
 ```
+
+若按上面的命令将 HPM5E31 构建到独立目录，使用 `west flash -d build/hpm5e31`。
 
 RTT、VOFA+ 和调参终端说明见 `docs/`。RTT 控制文件位于
 `/tmp/dust_infantry_body_rtt_openocd.*`。

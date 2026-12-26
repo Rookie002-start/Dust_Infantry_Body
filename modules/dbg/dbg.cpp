@@ -50,6 +50,15 @@ namespace dbg
     {
         PidKnobs g_pids[kMaxPids];
         uint8_t  g_pid_cnt = 0;
+        constexpr uint8_t kMaxCommands = 4;
+        struct Command
+        {
+            const char *name;
+            CommandFn fn;
+            void *ctx;
+        };
+        Command g_commands[kMaxCommands];
+        uint8_t g_command_cnt = 0;
     }
 
     bool RegisterPid(const PidKnobs &knobs)
@@ -64,6 +73,20 @@ namespace dbg
             }
         }
         g_pids[g_pid_cnt++] = knobs;                        // 复制一份，调用方传临时量也安全
+        return true;
+    }
+
+    bool RegisterCommand(const char *name, CommandFn fn, void *ctx)
+    {
+        if (name == nullptr || fn == nullptr || g_command_cnt >= kMaxCommands) {
+            return false;
+        }
+        for (uint8_t i = 0; i < g_command_cnt; ++i) {
+            if (std::strcmp(g_commands[i].name, name) == 0) {
+                return false;
+            }
+        }
+        g_commands[g_command_cnt++] = {name, fn, ctx};
         return true;
     }
 
@@ -297,6 +320,9 @@ namespace dbg
             Reply("pid <g> <a> out <kp> <ki>         改外环增益");
             Reply("pid <g> <a> in  <kp> <ki>         改内环增益");
             Reply("pid <g> <a> mon <ms>              周期打印该轴实时值（0=关）");
+            for (uint8_t i = 0; i < g_command_cnt; ++i) {
+                Reply("%-8s                           已注册业务命令", g_commands[i].name);
+            }
         }
 
         void RunLine(char *line)
@@ -320,6 +346,12 @@ namespace dbg
             if (strcmp(argv[0], "pid") == 0) {
                 CmdPid(argc - 1, argv + 1);
                 return;
+            }
+            for (uint8_t i = 0; i < g_command_cnt; ++i) {
+                if (strcmp(argv[0], g_commands[i].name) == 0) {
+                    (void)g_commands[i].fn(argc - 1, argv + 1, g_commands[i].ctx);
+                    return;
+                }
             }
 
             Reply("未知命令 '%s'，敲 help 看用法", argv[0]);

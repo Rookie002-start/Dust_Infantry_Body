@@ -1,0 +1,263 @@
+#include <dt-bindings/clock/hpm5e3y-clocks.h>
+#include <dt-bindings/pinctrl/hpmicro-pinctrl-common.h>
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/pwm/pwm.h>
+
+/ {
+    model = "Dust HPM5E31";
+
+    aliases {
+        user-can1 = &mcan3;
+        inter-can = &mcan1;
+        user-can3 = &mcan2;
+        remote-uart = &uart5;
+        vofa-uart = &uart6;
+        imu-spi = &icm42688p;
+        imu-pwm = &imu_heater;
+        buzzer-pwm = &buzzer;
+    };
+
+    chosen {
+        zephyr,console = &uart0;
+		zephyr,shell-uart = &uart0;
+        zephyr,watchdog = &ewdg0;
+    };
+
+    pwm {
+        compatible = "pwm-leds";
+
+        buzzer: buzzer {
+            pwms = <&pwm0 1 PWM_USEC(1000) PWM_POLARITY_NORMAL>;
+        };
+
+        imu_heater: imu-heater {
+            pwms = <&pwm0 4 PWM_USEC(1000) PWM_POLARITY_NORMAL>;
+        };
+    };
+};
+
+&{/soc} {
+    uart5: serial@f0054000 {
+        compatible = "hpmicro,hpm-uart";
+        reg = <0xf0054000 0x1000>;
+        interrupts = <24 1>;
+        interrupt-names = "uart";
+        interrupt-parent = <&plic>;
+        clocks = <&clk CLOCK_UART5 CLK_SRC_OSC24M 1>;
+        current-speed = <100000>;
+        pinctrl-0 = <&hpm5e31_uart5>;
+        pinctrl-names = "default";
+        dmas = <&hdma 0 0x12>, <&hdma 1 0x13>;
+        dma-names = "rx", "tx";
+        status = "okay";
+    };
+
+    uart6: serial@f0058000 {
+        compatible = "hpmicro,hpm-uart";
+        reg = <0xf0058000 0x1000>;
+        interrupts = <25 1>;
+        interrupt-names = "uart";
+        interrupt-parent = <&plic>;
+        clocks = <&clk CLOCK_UART6 CLK_SRC_OSC24M 1>;
+        current-speed = <921600>;
+        pinctrl-0 = <&hpm5e31_uart6>;
+        pinctrl-names = "default";
+        dmas = <&hdma 2 0x14>, <&hdma 3 0x15>;
+        dma-names = "rx", "tx";
+        status = "okay";
+    };
+
+    ewdg0: watchdog@f00b0000 {
+        compatible = "hpmicro,hpm-ewdg";
+        reg = <0xf00b0000 DT_SIZE_K(16)>;
+        interrupts = <38 1>;
+        interrupt-parent = <&plic>;
+        clk-name = <CLOCK_WATCHDOG0>;
+        status = "okay";
+    };
+
+    mcan1: can@f0304000 {
+        compatible = "hpmicro,hpm-mcan";
+        reg = <0xf0304000 DT_SIZE_K(16)>;
+        interrupts = <47 1>;
+        interrupt-parent = <&plic>;
+        clk-name = <CLOCK_CAN1>;
+        clk-source = <CLK_SRC_OSC24M>;
+        clk-divider = <1>;
+        pinctrl-0 = <&hpm5e31_mcan1>;
+        pinctrl-names = "default";
+        bitrate = <1000000>;
+        bitrate-data = <2000000>;
+        sample-point-data = <750>;
+        status = "okay";
+    };
+
+    mcan2: can@f0308000 {
+        compatible = "hpmicro,hpm-mcan";
+        reg = <0xf0308000 DT_SIZE_K(16)>;
+        interrupts = <48 1>;
+        interrupt-parent = <&plic>;
+        clk-name = <CLOCK_CAN2>;
+        clk-source = <CLK_SRC_OSC24M>;
+        clk-divider = <1>;
+        pinctrl-0 = <&hpm5e31_mcan2>;
+        pinctrl-names = "default";
+        bitrate = <1000000>;
+        status = "okay";
+    };
+
+    mcan3: can@f030c000 {
+        compatible = "hpmicro,hpm-mcan";
+        reg = <0xf030c000 DT_SIZE_K(16)>;
+        interrupts = <49 1>;
+        interrupt-parent = <&plic>;
+        clk-name = <CLOCK_CAN3>;
+        clk-source = <CLK_SRC_OSC24M>;
+        clk-divider = <1>;
+        pinctrl-0 = <&hpm5e31_mcan3>;
+        pinctrl-names = "default";
+        bitrate = <1000000>;
+        status = "okay";
+    };
+
+    spi3: spi@f007c000 {
+        compatible = "hpmicro,hpm-spi";
+        reg = <0xf007c000 DT_SIZE_K(16)>;
+        interrupts = <34 1>;
+        interrupt-parent = <&plic>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cs-sck-delay = <3>;
+        cs-minimum-high-time = <11>;
+        clocks = <&clk CLOCK_SPI3 CLK_SRC_OSC24M 1>;
+        pinctrl-0 = <&hpm5e31_spi3>;
+        pinctrl-names = "default";
+        status = "okay";
+
+        icm42688p: imu@0 {
+            compatible = "invensense,icm4268x";
+            reg = <0>;
+            spi-max-frequency = <1000000>;
+            int-gpios = <&gpioc 18 GPIO_ACTIVE_HIGH>;
+        };
+    };
+};
+
+&hdma {
+    status = "okay";
+};
+
+&gpioa {
+    /delete-property/ pinctrl-0;
+    /delete-property/ pinctrl-names;
+};
+
+&gpio0 {
+    gpioc: gpio@2 {
+        compatible = "hpmicro,hpm-gpio";
+        reg = <0x0 0x4000>;
+        gpio-controller;
+        #gpio-cells = <2>;
+        hpmicro-gpio-port = <2>;
+        interrupts = <3 1>;
+        interrupt-parent = <&plic>;
+        pinctrl-0 = <&hpm5e31_imu_int>;
+        pinctrl-names = "default";
+        status = "okay";
+    };
+};
+
+&mcan0 {
+    clk-source = <CLK_SRC_OSC24M>;
+    clk-divider = <1>;
+    pinctrl-0 = <&hpm5e31_mcan0>;
+    pinctrl-names = "default";
+    bitrate = <1000000>;
+    status = "okay";
+};
+
+&uart0 {
+    dmas = <&hdma 4 0x08>, <&hdma 5 0x09>;
+    dma-names = "rx", "tx";
+};
+
+&pwm0 {
+    pinctrl-0 = <&hpm5e31_pwm0>;
+    pinctrl-names = "default";
+    period-init = <1000>;
+    dead-zone-in-half-cycle = <0>;
+    status = "okay";
+};
+
+&pinctrl {
+    hpm5e31_mcan0: hpm5e31-mcan0 {
+        group0 {
+            pinmux = <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 0), IOC_TYPE_IOC, 0, 7)>,
+                     <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 1), IOC_TYPE_IOC, 0, 7)>;
+            input-enable;
+        };
+    };
+
+    hpm5e31_mcan1: hpm5e31-mcan1 {
+        group0 {
+            pinmux = <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 5), IOC_TYPE_IOC, 0, 7)>,
+                     <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 4), IOC_TYPE_IOC, 0, 7)>;
+            input-enable;
+        };
+    };
+
+    hpm5e31_mcan2: hpm5e31-mcan2 {
+        group0 {
+            pinmux = <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTD, 8), IOC_TYPE_IOC, 0, 7)>,
+                     <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTD, 9), IOC_TYPE_IOC, 0, 7)>;
+            input-enable;
+        };
+    };
+
+    hpm5e31_mcan3: hpm5e31-mcan3 {
+        group0 {
+            pinmux = <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTD, 15), IOC_TYPE_IOC, 0, 7)>,
+                     <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTD, 14), IOC_TYPE_IOC, 0, 7)>;
+            input-enable;
+        };
+    };
+
+    hpm5e31_uart5: hpm5e31-uart5 {
+        group0 {
+            pinmux = <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTA, 22), IOC_TYPE_IOC, 0, 2)>;
+            input-enable;
+        };
+    };
+
+    hpm5e31_uart6: hpm5e31-uart6 {
+        group0 {
+            pinmux = <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 24), IOC_TYPE_IOC, 0, 2)>,
+                     <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 25), IOC_TYPE_IOC, 0, 2)>;
+            input-enable;
+        };
+    };
+
+    hpm5e31_spi3: hpm5e31-spi3 {
+        group0 {
+            pinmux = <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 20), IOC_TYPE_IOC, 0, 5)>,
+                     <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 21), IOC_TYPE_IOC, 0, 5)>,
+                     <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 22), IOC_TYPE_IOC, 0, 5)>,
+                     <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 23), IOC_TYPE_IOC, 0, 5)>;
+            input-enable;
+        };
+    };
+
+    hpm5e31_imu_int: hpm5e31-imu-int {
+        group0 {
+            pinmux = <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTC, 18), IOC_TYPE_IOC, 0, 0)>;
+            input-enable;
+        };
+    };
+
+    hpm5e31_pwm0: hpm5e31-pwm0 {
+        group0 {
+            pinmux = <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTF, 1), IOC_TYPE_IOC, 0, 16)>,
+                     <HPMICRO_PINMUX(HPMICRO_PIN(HPMICRO_PORTD, 4), IOC_TYPE_IOC, 0, 16)>;
+        };
+    };
+};

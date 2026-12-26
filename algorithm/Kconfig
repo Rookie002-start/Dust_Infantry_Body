@@ -5,3 +5,11 @@ config ALG_LQR_ESO
       单轴 LQR + 三阶 ESO 力矩控制器（前馈 + LQR 反馈 + 扰动补偿 +
       偏置补偿 + 死区/软硬限幅/斜率限制），用于云台 yaw/pitch 力矩直驱。
       参考南京理工大学《单轴云台最优控制器设计》方案，见 algorithm/lqr_eso/。
+
+config ALG_PRBS_ISID
+    bool "Vendored PRBS three-stage system identification core"
+    default n
+    help
+      build upstream PRBS excitation, non-parametric FRF, parametric ISID,
+      and the unified safety/quality-gate pipeline. This algorithm injects
+      torque and must only be linked by the explicitly enabled hardware bench.

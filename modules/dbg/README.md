@@ -30,6 +30,8 @@ pid gimbal yaw mon 200              每 200ms 打一行实时值（0=关）
 * `CONFIG_DBG=n` 时 `dbg.hpp` 里的函数全是空操作（`return false` / 什么都不做），
   业务代码**不用写 #if**：线程照常独立、高内聚地跑，PID 初值取业务自己的常量；
 * 想加自己的命令/参数只改业务侧（登记更多 PID 即可），本模块不用动。
+* 非 PID 类台架命令可用 `dbg::RegisterCommand("id", Handler, ctx)` 注册。云台硬件辨识
+  注册的是 `id arm|start|abort|reset|status`，量产固件不启用。
 
 ## 业务侧怎么用（两行）
 

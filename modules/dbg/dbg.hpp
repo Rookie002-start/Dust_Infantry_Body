@@ -58,6 +58,7 @@ namespace dbg
 
     /// 实时值读取回调：返回 false 表示这一拍没有有效数据
     using PidLiveFn = bool (*)(void *ctx, PidLive &out);
+    using CommandFn = bool (*)(int argc, char **argv, void *ctx);
 
     /// 登记项：一条"轴"（一台电机）的两个环
     struct PidKnobs
@@ -73,6 +74,8 @@ namespace dbg
 #if defined(CONFIG_DBG)
     /// 登记一条双环 PID（业务初始化时调一次；表满或参数非法返回 false）
     bool RegisterPid(const PidKnobs &knobs);
+    /// Register a bench command name; handler returns true when the name matched.
+    bool RegisterCommand(const char *name, CommandFn fn, void *ctx = nullptr);
     /// 回一行给调参终端（走日志，串口和 RTT 都能看到）
     void Reply(const char *fmt, ...);
     /// 业务命令解析参数用的小工具（失败会自己回一行提示并返回 false）
@@ -81,6 +84,7 @@ namespace dbg
 #else
     // 没开调参终端：空操作 —— 业务代码照常调用，编译后不占任何资源
     inline bool RegisterPid(const PidKnobs &) { return false; }
+    inline bool RegisterCommand(const char *, CommandFn, void * = nullptr) { return false; }
     inline void Reply(const char *fmt, ...) { (void)fmt; }
     inline bool ParseFloat(const char *, const char *, float &) { return false; }
     inline bool ParseInt(const char *, const char *, long, long, long &) { return false; }

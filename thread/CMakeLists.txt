@@ -38,6 +38,11 @@ if(CONFIG_TRD_GIMBAL)
 		${CMAKE_CURRENT_SOURCE_DIR}
 		${CMAKE_CURRENT_SOURCE_DIR}/gimbal
 	)
+	if(CONFIG_TRD_GIMBAL_ID_BENCH)
+		target_sources(app PRIVATE
+			${CMAKE_CURRENT_SOURCE_DIR}/gimbal/gimbal_id_bench.cpp
+		)
+	endif()
 endif()
 
 if(CONFIG_TRD_TEST)
